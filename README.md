@@ -6,21 +6,24 @@ A self-hosted, read-only race information server using Go and the official MCP S
 
 | Tool | Purpose |
 | --- | --- |
-| `search_races` | Filter by name/location, province, distance, confirmed race date and registration status; paginate with limit/offset. |
-| `get_race` | Read public details using an ID such as `calendar:322`. |
-| `list_registration_changes` | Poll durable observed status changes using `after_id`; requires PostgreSQL. |
+| `search_races` | Discover races by year, month, province, A/B/C category, full/half distance and source status. Also filter by keyword/confirmed dates, sort by date and paginate. |
+| `get_race` | Revisit public details using a stable ID such as `calendar:322`, including race date, start time, location and source status. |
 
-All race responses include source links, fetch timestamps and coverage warnings. There are no booking or registration actions. This version does not deliver webhooks, provide ICS/RSS, or include other providers.
+All race responses include source links, fetch timestamps and coverage warnings. Race queries use bounded in-memory caches and make no database queries. PostgreSQL is used only for OAuth state. There is no stored race catalog, change log or background polling job.
+
+The MCP client (such as dot) owns the workflow: search a date range, compare returned IDs with its own previous results, check user preferences and notify about new matches. When the user registers for a race, the client remembers its ID, periodically calls `get_race`, compares the fields with earlier observations and decides whether to notify. The server supplies current observations; it does not remember watched races, track registration decisions or deliver notifications.
 
 ## Data scope and permitted use
 
-The upstream public homepage embeds two separate datasets: the annual calendar (`initialRaces`) and currently open registrations (`initialOpenRaces`, including cross-year events). The adapter merges both by source ID, giving the open-registration data precedence. Race detail pages expose a smaller public object. Only these embedded JSON values are decoded; upstream JavaScript is never executed and `/api/` is never accessed. Responses are size-limited, requests time out, redirects are rejected, concurrent requests for the same page are coalesced and failures back off for one minute.
+The upstream public annual pages embed two datasets: the annual calendar (`initialRaces`) and currently open registrations (`initialOpenRaces`, including cross-year events). The adapter merges both by source ID, giving the open-registration data precedence. An explicit `year` selects its annual page. Otherwise date bounds determine which annual pages to fetch, with at most three calendar years per request. With only one date bound, that bound's year is searched; without a year or date bounds, the default calendar page is used. Unavailable annual pages return errors instead of silently substituting another year. Race detail pages expose a smaller public object. Only these embedded JSON values are decoded; upstream JavaScript is never executed and `/api/` is never accessed. Responses are size-limited, requests time out, redirects are rejected, concurrent requests for the same page are coalesced and failures back off for one minute.
 
 **The source is disabled by default.** Arrange permitted data use with the source operator before setting `SOURCE_ENABLED=true`. Respect the upstream terms on automated collection and reuse; this service does not grant data-use permission. The repository contains synthetic fixtures, not a redistributed live catalog. Runtime responses preserve source attribution through `source_url`. No upstream permission is claimed by this project.
 
-Coverage is partial: the default annual calendar and the homepage's open registrations do not represent a complete multi-year catalog. Hong Kong, Macau and 5K/10K races are not guaranteed. An empty result means no matching records in the observed data, not no races in that region. Only explicit full/half marathon labels are normalized to 42.195/21.0975 km; other labels remain in `events` without guessed distances.
+Coverage is partial: requested annual calendars and their open registrations do not represent a complete race catalog. Hong Kong, Macau and 5K/10K races are not guaranteed. An empty result means no matching records in the observed data, not no races in that region. Only explicit full/half marathon labels are normalized to 42.195/21.0975 km; other labels remain in `events` without guessed distances.
 
 `registration_status` is `open`, `upcoming`, `closed` or `unknown`. Other upstream states (including `ended` and `cancelled`) remain in `source_status`; they do not imply a specific registration deadline. `upcoming` is a source label, not a confirmed future registration opening. Unconfirmed dates remain in `date_original` and are excluded from date-filtered results. Exact registration windows, fees, organizer entry links and lottery results are unavailable. `days_to_close`, when present, is a relative value observed at `fetched_at`; the server does not invent a closing timestamp.
+
+The current provider does not expose shuttle arrangements, organizer announcements or post-registration notices. Missing information does not mean no update exists. The client needs official organizer channels or another provider to monitor those topics; this adapter currently supports comparing the public race date, start time, location and source status.
 
 ## Quick start: static API key
 
@@ -37,16 +40,33 @@ Connect your MCP client to `http://localhost:8080/mcp` with `Authorization: Bear
 
 ```json
 {
+  "year": 2027,
+  "months": [1, 2, 3, 4, 5, 6],
   "regions": ["广东", "香港", "澳门"],
+  "categories": ["A", "B"],
   "distances_km": [21.0975],
   "date_from": "2027-01-01",
   "date_to": "2027-06-30",
-  "registration_status": ["open", "upcoming"],
+  "statuses": ["open", "upcoming"],
+  "sort": "date_asc",
   "limit": 50
 }
 ```
 
-Search returns `total` and an optional `next_offset`. The default limit is 50 and the maximum is 200. Pagination is over the current cached observation; records may shift after refresh.
+The source calendar's filter controls map to MCP arguments as follows. Multiple values within one filter are ORed; different filters are ANDed.
+
+| Calendar filter | Argument | Values |
+| --- | --- | --- |
+| Year | `year` | Published calendar year |
+| Month | `months` | Integers 1–12 |
+| Province | `regions` | Province names, such as 广东 |
+| Category | `categories` | `A`, `B`, `C` |
+| Race event | `distances_km` | Full marathon `42.195`, half marathon `21.0975` |
+| Current state | `statuses` | `upcoming` (registration not yet open), `open` (registration open), `closed` (awaiting race), `racing`, `ended`; `cancelled` is also supported |
+
+`query`, `date_from`, `date_to` and the normalized `registration_status` filter remain available. `year` and `months` use the source's calendar buckets, including tentative dates exposed as `calendar_year` and `calendar_month`. `date_from` and `date_to` require confirmed dates; an explicit `year` must agree with the bounds. A tentative calendar month never confirms an exact race date.
+
+Search returns `total`, `sorted_by`, `queried_years` and an optional `next_offset`. An empty `queried_years` means the default calendar page was used. `sort` accepts `date_asc` (default) or `date_desc`; races without confirmed dates are placed last. The default limit is 50 and the maximum is 200. Pagination is over the current cached observation; records may shift after refresh. Results represent current known races, not publication order or a feed of newly added records. The client identifies new matches by remembering stable IDs.
 
 ## OAuth for ChatGPT
 
@@ -67,17 +87,9 @@ Like Relay, this implementation accepts only the documented ChatGPT CIMD client 
 
 PostgreSQL stores only credential digests. Authorization codes are single-use, browser sessions use secure HTTP-only cookies, access tokens expire after an hour, and refresh token families expire after 30 days. Refresh reuse revokes the family. Changes to the origin, issuer, client credentials or allowed email invalidate earlier grants. Back up PostgreSQL if grants should survive replacement of the service.
 
-## Registration change polling
-
-With `DATABASE_URL`, every successful catalog refresh commits observed source statuses and their changes in one transaction. The first fetch establishes a silent baseline. Subsequent observations record `race.discovered`, `registration.opened`, `registration.closed`, `registration.updated`, `race.cancelled` and `race.ended`. Older observations cannot replace a newer persisted baseline. Missing records do not produce closure events. Relative countdown changes and race detail reads do not produce events.
-
-Call `list_registration_changes` with `{"after_id":0,"limit":50}`, process the results, and save `next_after_id` for the next call. Changes are retained for 30 days; actual retention deletions determine whether a cursor is expired, including when the retained log is empty. Database ID gaps alone do not invalidate a cursor. Advance the cursor only after processing each batch. If refreshing the source fails or it is disabled, persisted history is still returned with `refresh_warning`; this does not indicate that the source is up to date. Database failures still return errors. This is a polling interface, not an MCP Events extension or webhook subscription. Filtering the returned changes and scheduling notifications belongs to the consuming client in this version.
-
-By default refreshes happen on demand and respect `CACHE_TTL`. Enable optional background observation with `POLL_INTERVAL=30m` or longer. It requires an enabled source, PostgreSQL and an interval at least `CACHE_TTL`. Intermediate state transitions between observations can be missed. Replicas share a locked durable baseline, but each has its own HTTP cache; use a single instance for predictable upstream request volume and observation ordering.
-
 ## Configuration and deployment
 
-See [.env.example](.env.example) for all settings. Environment files are not automatically loaded by the binary. `CACHE_TTL` defaults to `30m` and must be at least `5m`. `POLL_INTERVAL=0` disables background synchronization. The binary listens on `:8080` by default. PostgreSQL access, transactions and migrations use GORM without raw SQL execution; parameterized `Where` conditions are supported. The database user needs schema creation/update permissions. API-key-only queries can run without a database.
+See [.env.example](.env.example) for all settings. Environment files are not automatically loaded by the binary. `CACHE_TTL` defaults to `30m` and must be at least `5m`. Refreshes happen only on client requests. The binary listens on `:8080` by default. PostgreSQL is opened only when OAuth is enabled and stores only OAuth state; `DATABASE_URL` is ignored in API-key-only mode. OAuth database access, transactions and migrations use GORM without raw SQL execution; parameterized `Where` conditions are supported. The OAuth database user needs schema creation/update permissions.
 
 ```sh
 docker build -t race-mcp:local .

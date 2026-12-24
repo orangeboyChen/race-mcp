@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,7 +25,7 @@ type config struct {
 	Listen, Origin, Database string
 	Auth                     mcpoauth.Config
 	SourceEnabled            bool
-	TTL, Poll                time.Duration
+	TTL                      time.Duration
 }
 
 func fromEnv(env func(string) string) (config, error) {
@@ -41,23 +40,15 @@ func fromEnv(env func(string) string) (config, error) {
 		}
 		c.SourceEnabled = v
 	}
-	for _, p := range []struct {
-		name   string
-		target *time.Duration
-	}{{"CACHE_TTL", &c.TTL}, {"POLL_INTERVAL", &c.Poll}} {
-		if raw := env(p.name); raw != "" {
-			v, e := time.ParseDuration(raw)
-			if e != nil || v < 0 {
-				return c, fmt.Errorf("invalid %s", p.name)
-			}
-			*p.target = v
+	if raw := env("CACHE_TTL"); raw != "" {
+		v, err := time.ParseDuration(raw)
+		if err != nil {
+			return c, errors.New("invalid CACHE_TTL")
 		}
+		c.TTL = v
 	}
 	if c.TTL < 5*time.Minute {
 		return c, errors.New("CACHE_TTL must be at least 5m")
-	}
-	if c.Poll > 0 && (c.Poll < c.TTL || c.Poll < 5*time.Minute || !c.SourceEnabled || c.Database == "") {
-		return c, errors.New("POLL_INTERVAL requires Calendar, DATABASE_URL, and an interval at least CACHE_TTL and 5m")
 	}
 	if err := c.Auth.Validate(c.Origin); err != nil {
 		return c, err
@@ -69,7 +60,7 @@ func fromEnv(env func(string) string) (config, error) {
 }
 
 func handler(c config, db *gorm.DB) (http.Handler, *races.Service) {
-	s := &races.Service{TTL: c.TTL, DB: db}
+	s := &races.Service{TTL: c.TTL}
 	if c.SourceEnabled {
 		s.Provider = &races.Calendar{}
 	}
@@ -100,7 +91,7 @@ func handler(c config, db *gorm.DB) (http.Handler, *races.Service) {
 
 func run(ctx context.Context, c config) error {
 	var db *gorm.DB
-	if c.Database != "" {
+	if c.Auth.Enabled() {
 		var err error
 		db, err = gorm.Open(postgres.Open(c.Database), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 		if err != nil {
@@ -116,21 +107,16 @@ func run(ctx context.Context, c config) error {
 		sqlDB.SetConnMaxLifetime(30 * time.Minute)
 		startup, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		if db.WithContext(startup).AutoMigrate(&mcpoauth.Grant{}) != nil || races.Migrate(db.WithContext(startup)) != nil {
+		if db.WithContext(startup).AutoMigrate(&mcpoauth.Grant{}) != nil {
 			return errors.New("could not initialize database schema")
 		}
 	}
-	ctx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-	h, s := handler(c, db)
+	h, _ := handler(c, db)
 	listener, err := net.Listen("tcp", c.Listen)
 	if err != nil {
 		return errors.New("could not listen on configured address")
 	}
 	defer listener.Close()
-	if c.Poll > 0 {
-		go s.Poll(ctx, c.Poll, func(err error) { slog.Warn("race synchronization failed", "error", err) })
-	}
 	server := &http.Server{Addr: c.Listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	slog.Info("race-mcp listening", "address", c.Listen, "source_enabled", c.SourceEnabled, "oauth_enabled", c.Auth.Enabled())
 	return serve(ctx, server, listener)

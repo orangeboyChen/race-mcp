@@ -5,7 +5,8 @@ name="race-mcp-smoke-$RANDOM-$$"
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker run --detach --name "$name" -p 127.0.0.1::8080 \
-  -e MCP_BEARER_TOKEN=synthetic-smoke-key -e SOURCE_ENABLED=false "$image" >/dev/null
+  -e MCP_BEARER_TOKEN=synthetic-smoke-key -e SOURCE_ENABLED=false \
+  -e DATABASE_URL='postgres://unused:unused@127.0.0.1:1/unused?connect_timeout=1' "$image" >/dev/null
 port=$(docker port "$name" 8080/tcp | awk -F: '{print $NF}')
 python3 - "$port" <<'PY'
 import json, sys, time, urllib.request, urllib.error
@@ -38,9 +39,9 @@ with rpc('initialize', {'protocolVersion':'2025-03-26','capabilities':{},'client
     assert json.load(response)['result']['serverInfo']['name'] == 'race-mcp'
 with rpc('tools/list', {}) as response:
     assert {tool['name'] for tool in json.load(response)['result']['tools']} == {
-        'search_races','get_race','list_registration_changes',
+        'search_races','get_race',
     }
 with rpc('tools/call', {'name':'search_races','arguments':{}}) as response:
     assert json.load(response)['result']['isError'] is True
-print('Container health, bearer authentication, MCP discovery and disabled-provider behavior passed.')
+print('Database-free API key mode, container health, bearer authentication, MCP discovery and disabled-provider behavior passed.')
 PY

@@ -36,7 +36,7 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `<!doctype html><html lang="en"><title>Race MCP</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <h1>Allow ChatGPT to query race information?</h1>
-<p>ChatGPT will be able to search races, read race details and query observed registration changes.</p>
+<p>ChatGPT will be able to search races and read public race details.</p>
 <form method="post"><button>Continue to sign in</button></form>
 <p>Close this page to cancel.</p></html>`)
 		return

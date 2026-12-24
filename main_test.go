@@ -24,8 +24,7 @@ func TestConfig(t *testing.T) {
 		{map[string]string{}, false}, {map[string]string{"MCP_BEARER_TOKEN": "fixture"}, true},
 		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "SOURCE_ENABLED": "wat"}, false},
 		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "CACHE_TTL": "1m"}, false},
-		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "POLL_INTERVAL": "30m"}, false},
-		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "SOURCE_ENABLED": "true", "DATABASE_URL": "fixture", "POLL_INTERVAL": "30m"}, true},
+		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "SOURCE_ENABLED": "true", "DATABASE_URL": "unused"}, true},
 		{map[string]string{"OAUTH_ISSUER": "https://id.example", "OAUTH_CLIENT_ID": "fixture", "OAUTH_CLIENT_SECRET": "fixture", "OAUTH_ALLOWED_EMAIL": "owner@example.com", "MCP_PUBLIC_ORIGIN": "https://races.example", "DATABASE_URL": "fixture"}, true},
 	} {
 		_, err := fromEnv(func(k string) string { return test.env[k] })
@@ -98,11 +97,11 @@ func TestGracefulShutdownWaitsForHandlers(t *testing.T) {
 type fixtureProvider struct{}
 
 func (fixtureProvider) Name() string { return "calendar" }
-func (fixtureProvider) List(context.Context) ([]races.Race, error) {
+func (fixtureProvider) List(context.Context, int) ([]races.Race, error) {
 	return []races.Race{{ID: "calendar:1", Name: "Synthetic Race", Province: "广东", RegistrationStatus: "open", SourceURL: "https://source.example/race/1", FetchedAt: time.Now()}}, nil
 }
 func (p fixtureProvider) Get(ctx context.Context, _ string) (races.Race, error) {
-	rows, e := p.List(ctx)
+	rows, e := p.List(ctx, 0)
 	return rows[0], e
 }
 
@@ -139,10 +138,10 @@ func TestMCPOverHTTP(t *testing.T) {
 	}
 	defer session.Close()
 	listed, err := session.ListTools(t.Context(), nil)
-	if err != nil || len(listed.Tools) != 3 {
+	if err != nil || len(listed.Tools) != 2 {
 		t.Fatalf("tools: %+v %v", listed, err)
 	}
-	for _, name := range []string{"search_races", "get_race", "list_registration_changes"} {
+	for _, name := range []string{"search_races", "get_race"} {
 		args := map[string]any{}
 		if name == "get_race" {
 			args["id"] = "calendar:1"
@@ -150,12 +149,6 @@ func TestMCPOverHTTP(t *testing.T) {
 		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
 		if err != nil {
 			t.Fatal(err)
-		}
-		if name == "list_registration_changes" {
-			if !result.IsError {
-				t.Fatal("history without DB succeeded")
-			}
-			continue
 		}
 		if result.IsError {
 			t.Fatalf("%s: %+v", name, result)

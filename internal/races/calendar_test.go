@@ -10,7 +10,7 @@ import (
 )
 
 func syntheticPage(annual, open string) []byte {
-	data := `1:["$","$L1",null,{"initialRaces":` + annual + `,"initialOpenRaces":` + open + `}]`
+	data := `1:["$","$L1",null,{"initialRaces":` + annual + `,"initialOpenRaces":` + open + `,"currentYear":2027}]`
 	var page strings.Builder
 	page.WriteString(`<html><script>self.__next_f.push([0])</script>`)
 	for _, part := range []string{data[:len(data)/2], data[len(data)/2:]} {
@@ -80,15 +80,23 @@ func TestCalendarHTTP(t *testing.T) {
 	status := 200
 	body := string(syntheticPage("["+syntheticRace+"]", "[]"))
 	calls := 0
+	lastPath := ""
 	p := &Calendar{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
+		lastPath = r.URL.Path
 		if r.URL.Scheme+"://"+r.URL.Host != sourceOrigin || r.Header.Get("User-Agent") == "" {
 			t.Fatal("unexpected request")
 		}
 		return &http.Response{StatusCode: status, Header: http.Header{"Location": []string{"https://other.example/"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})}}
-	if _, err := p.List(t.Context()); err != nil {
+	if _, err := p.List(t.Context(), 0); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := p.List(t.Context(), 2027); err != nil || lastPath != "/2027" {
+		t.Fatalf("annual calendar: %s %v", lastPath, err)
+	}
+	if _, err := p.List(t.Context(), 2026); err == nil {
+		t.Fatal("accepted a different annual calendar")
 	}
 	for _, id := range []string{"../api/private", "calendar:0", "other:1", "1?x=y", "https://bad.example"} {
 		before := calls
@@ -106,12 +114,12 @@ func TestCalendarHTTP(t *testing.T) {
 	}
 	status = 302
 	before := calls
-	if _, err := p.List(t.Context()); err == nil || calls != before+1 {
+	if _, err := p.List(t.Context(), 0); err == nil || calls != before+1 {
 		t.Fatal("followed redirect")
 	}
 	status = 200
 	body = strings.Repeat("x", pageLimit+1)
-	if _, err := p.List(t.Context()); err == nil {
+	if _, err := p.List(t.Context(), 0); err == nil {
 		t.Fatal("accepted oversized body")
 	}
 }

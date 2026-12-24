@@ -138,6 +138,13 @@ func (s sourceRace) normalize(at time.Time) (Race, error) {
 	}
 	id := strconv.FormatInt(s.ID, 10)
 	r := Race{ID: "calendar:" + id, Provider: "calendar", Name: s.Title, Province: s.Province, Location: s.Location, DateOriginal: s.DateOriginal, DateConfirmed: s.Specific, Events: s.Events, DistancesKM: []float64{}, Category: s.Category, InternationalLabel: s.Label, Status: s.Status, RegistrationStatus: "unknown", Lottery: s.Lottery, DaysToClose: s.DaysToClose, SourceURL: sourceOrigin + "/race/" + id, FetchedAt: at}
+	// Preserve source calendar buckets without claiming a tentative day is confirmed.
+	if len(s.Date) >= 10 {
+		if date, err := time.Parse("2006-01-02", s.Date[:10]); err == nil {
+			r.CalendarYear = date.Year()
+			r.CalendarMonth = int(date.Month())
+		}
+	}
 	if s.Status == "open" || s.Status == "upcoming" || s.Status == "closed" {
 		r.RegistrationStatus = s.Status
 	}
@@ -165,6 +172,7 @@ func (s sourceRace) normalize(at time.Time) (Race, error) {
 			return Race{}, errors.New("Calendar confirmed date is invalid")
 		}
 		r.Date = parsed.Format("2006-01-02")
+		r.CalendarYear, r.CalendarMonth = parsed.Year(), int(parsed.Month())
 		if s.ActualDate != "" || len(s.Date) > 10 {
 			r.StartsAt = parsed.Format(time.RFC3339)
 		}
@@ -205,11 +213,24 @@ func ParseList(body []byte, at time.Time) ([]Race, error) {
 	return result, nil
 }
 
-func (p *Calendar) List(ctx context.Context) ([]Race, error) {
+func (p *Calendar) List(ctx context.Context, year int) ([]Race, error) {
+	if year != 0 && (year < 1900 || year > 2100) {
+		return nil, errors.New("invalid calendar year")
+	}
 	startedAt := time.Now().UTC()
-	body, err := p.fetch(ctx, "/")
+	path := "/"
+	if year != 0 {
+		path += strconv.Itoa(year)
+	}
+	body, err := p.fetch(ctx, path)
 	if err != nil {
 		return nil, err
+	}
+	if year != 0 {
+		var servedYear int
+		if field(flight(body), "currentYear", &servedYear) != nil || servedYear != year {
+			return nil, errors.New("Calendar page did not confirm the requested year")
+		}
 	}
 	return ParseList(body, startedAt)
 }

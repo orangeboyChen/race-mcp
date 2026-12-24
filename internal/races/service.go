@@ -3,12 +3,13 @@ package races
 import (
 	"context"
 	"errors"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
-	"gorm.io/gorm"
 )
 
 type entry struct {
@@ -19,7 +20,6 @@ type entry struct {
 type Service struct {
 	Provider Provider
 	TTL      time.Duration
-	DB       *gorm.DB
 	mu       sync.Mutex
 	cache    map[string]entry
 	flights  singleflight.Group
@@ -46,17 +46,13 @@ func (s *Service) load(ctx context.Context, key string) ([]Race, error) {
 		defer cancel()
 		var rows []Race
 		var err error
-		if key == "list" {
-			rows, err = s.Provider.List(request)
+		if strings.HasPrefix(key, "list:") {
+			year, _ := strconv.Atoi(strings.TrimPrefix(key, "list:"))
+			rows, err = s.Provider.List(request, year)
 		} else {
 			var r Race
 			r, err = s.Provider.Get(request, key)
 			rows = []Race{r}
-		}
-		if err == nil && key == "list" && s.DB != nil {
-			if e := Record(request, s.DB, s.Provider.Name(), rows); e != nil {
-				err = errors.New("could not persist registration history")
-			}
 		}
 		ttl := s.TTL
 		if ttl <= 0 {
@@ -76,7 +72,7 @@ func (s *Service) load(ctx context.Context, key string) ([]Race, error) {
 		}
 		if len(s.cache) >= 1024 {
 			for k := range s.cache {
-				if k != "list" {
+				if !strings.HasPrefix(k, "list:") {
 					delete(s.cache, k)
 					break
 				}
@@ -98,27 +94,60 @@ func (s *Service) load(ctx context.Context, key string) ([]Race, error) {
 }
 
 type SearchResult struct {
-	Races      []Race   `json:"races"`
-	Total      int      `json:"total"`
-	NextOffset *int     `json:"next_offset,omitempty"`
-	Coverage   Coverage `json:"coverage"`
+	Races        []Race   `json:"races"`
+	Total        int      `json:"total"`
+	NextOffset   *int     `json:"next_offset,omitempty"`
+	Coverage     Coverage `json:"coverage"`
+	SortedBy     string   `json:"sorted_by"`
+	QueriedYears []int    `json:"queried_years"`
 }
 
 func (s *Service) Search(ctx context.Context, f Filter) (SearchResult, error) {
-	result := SearchResult{Races: []Race{}, Coverage: CalendarCoverage}
+	result := SearchResult{Races: []Race{}, Coverage: CalendarCoverage, SortedBy: f.Sort}
+	if result.SortedBy == "" {
+		result.SortedBy = "date_asc"
+	}
 	if err := f.Validate(); err != nil {
 		return result, err
 	}
-	rows, err := s.load(ctx, "list")
-	if err != nil {
-		return result, err
+	queryCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	byID := map[string]Race{}
+	result.QueriedYears = []int{}
+	for _, year := range f.years() {
+		rows, err := s.load(queryCtx, "list:"+strconv.Itoa(year))
+		if err != nil {
+			return result, err
+		}
+		if year != 0 {
+			result.QueriedYears = append(result.QueriedYears, year)
+		}
+		for _, r := range rows {
+			byID[r.ID] = r
+		}
 	}
 	matched := []Race{}
-	for _, r := range rows {
+	for _, r := range byID {
 		if f.Match(r) {
 			matched = append(matched, r)
 		}
 	}
+	sort.Slice(matched, func(i, j int) bool {
+		a, b := matched[i], matched[j]
+		if a.Date == "" || b.Date == "" {
+			if a.Date != b.Date {
+				return b.Date == ""
+			}
+			return a.ID < b.ID
+		}
+		if a.Date == b.Date {
+			return a.ID < b.ID
+		}
+		if result.SortedBy == "date_desc" {
+			return a.Date > b.Date
+		}
+		return a.Date < b.Date
+	})
 	result.Total = len(matched)
 	limit := f.Limit
 	if limit == 0 {
@@ -145,24 +174,4 @@ func (s *Service) Get(ctx context.Context, id string) (Race, error) {
 }
 func trimID(id string) string {
 	return strings.TrimPrefix(id, "calendar:")
-}
-
-// Poll only when explicitly configured; errors leave the last baseline intact.
-func (s *Service) Poll(ctx context.Context, interval time.Duration, onError func(error)) {
-	refresh := func() {
-		if _, err := s.load(ctx, "list"); err != nil && ctx.Err() == nil {
-			onError(err)
-		}
-	}
-	refresh()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			refresh()
-		}
-	}
 }
