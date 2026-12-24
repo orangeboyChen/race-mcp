@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -119,26 +120,44 @@ func run(ctx context.Context, c config) error {
 			return errors.New("could not initialize database schema")
 		}
 	}
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	h, s := handler(c, db)
+	listener, err := net.Listen("tcp", c.Listen)
+	if err != nil {
+		return errors.New("could not listen on configured address")
+	}
+	defer listener.Close()
 	if c.Poll > 0 {
 		go s.Poll(ctx, c.Poll, func(err error) { slog.Warn("race synchronization failed", "error", err) })
 	}
 	server := &http.Server{Addr: c.Listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	slog.Info("race-mcp listening", "address", c.Listen, "source_enabled", c.SourceEnabled, "oauth_enabled", c.Auth.Enabled())
+	return serve(ctx, server, listener)
+}
+
+func serve(ctx context.Context, server *http.Server, listener net.Listener) error {
 	stopped := make(chan struct{})
+	shutdownDone := make(chan struct{})
 	defer close(stopped)
 	go func() {
+		defer close(shutdownDone)
 		select {
 		case <-ctx.Done():
 			shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			_ = server.Shutdown(shutdown)
+			if server.Shutdown(shutdown) != nil {
+				_ = server.Close()
+			}
 		case <-stopped:
 		}
 	}()
-	slog.Info("race-mcp listening", "address", c.Listen, "source_enabled", c.SourceEnabled, "oauth_enabled", c.Auth.Enabled())
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return errors.New("HTTP server failed")
 	}
+	// Serve returns as soon as the listener closes. Wait for in-flight handlers
+	// before run's database cleanup executes.
+	<-shutdownDone
 	return nil
 }
 

@@ -206,13 +206,15 @@ func ParseList(body []byte, at time.Time) ([]Race, error) {
 }
 
 func (p *Calendar) List(ctx context.Context) ([]Race, error) {
+	startedAt := time.Now().UTC()
 	body, err := p.fetch(ctx, "/")
 	if err != nil {
 		return nil, err
 	}
-	return ParseList(body, time.Now().UTC())
+	return ParseList(body, startedAt)
 }
 func (p *Calendar) Get(ctx context.Context, id string) (Race, error) {
+	startedAt := time.Now().UTC()
 	id = strings.TrimPrefix(id, "calendar:")
 	if !numericID.MatchString(id) {
 		return Race{}, errors.New("race id must be calendar:<positive numeric id>")
@@ -228,5 +230,5 @@ func (p *Calendar) Get(ctx context.Context, id string) (Race, error) {
 	if strconv.FormatInt(source.ID, 10) != id {
 		return Race{}, errors.New("Calendar returned a different race id")
 	}
-	return source.normalize(time.Now().UTC())
+	return source.normalize(startedAt)
 }

@@ -30,11 +30,12 @@ func NewMCP(s *Service) *mcp.Server {
 		Limit   int    `json:"limit,omitempty" jsonschema:"Default 50, maximum 200"`
 	}
 	type changesResult struct {
-		Changes       []Change `json:"changes"`
-		NextAfterID   uint64   `json:"next_after_id"`
-		RetentionDays int      `json:"retention_days"`
-		Coverage      Coverage `json:"coverage"`
-		Note          string   `json:"note"`
+		Changes        []Change `json:"changes"`
+		NextAfterID    uint64   `json:"next_after_id"`
+		RetentionDays  int      `json:"retention_days"`
+		Coverage       Coverage `json:"coverage"`
+		Note           string   `json:"note"`
+		RefreshWarning string   `json:"refresh_warning,omitempty"`
 	}
 	mcp.AddTool(server, &mcp.Tool{Name: "list_registration_changes", Description: "Poll durable observed registration changes using an after_id cursor. Requires PostgreSQL. First successful calendar fetch establishes a silent baseline. No webhook delivery.", Annotations: read}, func(ctx context.Context, _ *mcp.CallToolRequest, input changesInput) (*mcp.CallToolResult, changesResult, error) {
 		if s.DB == nil {
@@ -43,15 +44,17 @@ func NewMCP(s *Service) *mcp.Server {
 		if input.Limit < 0 || input.Limit > 200 {
 			return nil, changesResult{}, errors.New("limit must be 0..200")
 		}
-		if _, err := s.load(ctx, "list"); err != nil {
-			return nil, changesResult{}, err
-		}
+		_, refreshErr := s.load(ctx, "list")
 		rows, err := Changes(ctx, s.DB, input.AfterID, input.Limit)
 		next := input.AfterID
 		if len(rows) > 0 {
 			next = rows[len(rows)-1].ID
 		}
-		return nil, changesResult{rows, next, 30, CalendarCoverage, "Observed changes only. No event is inferred from a race disappearing. Polling can miss intermediate transitions; no complete multi-year or real-time guarantee."}, err
+		result := changesResult{Changes: rows, NextAfterID: next, RetentionDays: 30, Coverage: CalendarCoverage, Note: "Observed changes only. No event is inferred from a race disappearing. Polling can miss intermediate transitions; no complete multi-year or real-time guarantee."}
+		if refreshErr != nil {
+			result.RefreshWarning = refreshErr.Error()
+		}
+		return nil, result, err
 	})
 	return server
 }
