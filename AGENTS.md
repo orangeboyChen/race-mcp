@@ -1,0 +1,8 @@
+# Repository instructions
+
+- Use Go and the official MCP SDK. Keep documentation, service text, commits and PR descriptions in English. Use Conventional Commits and focused branches; open PRs against main without merging them.
+- Use GORM for database access. Never commit credentials or copied live race catalogs. Use synthetic fixtures and keep CI independent of Calendar.
+- Parse only public page data; never execute upstream JavaScript or access private APIs. Keep source attribution, observation timestamps and coverage limitations in tool results.
+- Preserve fail-closed authentication. OAuth follows Health Activity Relay's single-owner ChatGPT CIMD flow. Keep static bearer support alongside OAuth.
+- Run gofmt, go vet ./..., go test -race ./..., and the PostgreSQL integration suite before submitting. Build Linux AMD64 and ARM64 images on native CI runners. Publish releases manually.
+- Always request elevated execution when using gh locally.

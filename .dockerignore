@@ -1,0 +1,4 @@
+.git
+.env
+coverage.out
+race-mcp
