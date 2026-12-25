@@ -17,6 +17,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/orangeboyChen/race-mcp/internal/articles"
 	"github.com/orangeboyChen/race-mcp/internal/races"
 )
 
@@ -24,6 +25,7 @@ type config struct {
 	Listen, BearerToken string
 	SourceEnabled       bool
 	TTL                 time.Duration
+	Articles            articles.Config
 }
 
 func fromEnv(env func(string) string) (config, error) {
@@ -51,10 +53,12 @@ func fromEnv(env func(string) string) (config, error) {
 	if c.BearerToken == "" {
 		return c, errors.New("MCP_BEARER_TOKEN is required")
 	}
-	return c, nil
+	var err error
+	c.Articles, err = articles.FromEnv(env)
+	return c, err
 }
 
-func handler(c config) (http.Handler, *races.Service) {
+func handler(c config, articleStore *articles.Store) (http.Handler, *races.Service) {
 	s := &races.Service{TTL: c.TTL}
 	if c.SourceEnabled {
 		s.Provider = &races.Calendar{}
@@ -68,6 +72,9 @@ func handler(c config) (http.Handler, *races.Service) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mcpServer := races.NewMCP(s)
+	if articleStore != nil {
+		articles.AddTool(mcpServer, articleStore, c.Articles)
+	}
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	expected := sha256.Sum256([]byte(c.BearerToken))
 	verify := func(_ context.Context, token string, r *http.Request) (*auth.TokenInfo, error) {
@@ -85,14 +92,38 @@ func handler(c config) (http.Handler, *races.Service) {
 }
 
 func run(ctx context.Context, c config) error {
-	h, _ := handler(c)
+	var articleStore *articles.Store
+	if c.Articles.Enabled() {
+		startup, cancel := context.WithTimeout(ctx, 15*time.Second)
+		store, err := articles.Open(startup, c.Articles.DatabaseURL)
+		cancel()
+		if err != nil {
+			return err
+		}
+		articleStore = store
+		defer store.Close()
+	}
+	h, _ := handler(c, articleStore)
 	listener, err := net.Listen("tcp", c.Listen)
 	if err != nil {
 		return errors.New("could not listen on configured address")
 	}
 	defer listener.Close()
 	server := &http.Server{Addr: c.Listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
-	slog.Info("race-mcp listening", "address", c.Listen, "source_enabled", c.SourceEnabled)
+	if articleStore != nil {
+		workerCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		collector := articles.NewCollector(c.Articles, articleStore, slog.Default())
+		go func() {
+			defer close(done)
+			collector.Run(workerCtx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
+	slog.Info("race-mcp listening", "address", c.Listen, "source_enabled", c.SourceEnabled, "articles_enabled", articleStore != nil)
 	return serve(ctx, server, listener)
 }
 

@@ -1,0 +1,174 @@
+package articles
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed schema.sql
+var schema string
+
+const (
+	migrationLock  int64 = 91605034232601
+	collectionLock int64 = 91605034232602
+)
+
+type Store struct {
+	pool *pgxpool.Pool
+}
+
+type Article struct {
+	ID            string     `json:"id"`
+	Account       string     `json:"account"`
+	Title         string     `json:"title"`
+	Author        string     `json:"author"`
+	Publisher     string     `json:"publisher"`
+	Body          string     `json:"body"`
+	URL           string     `json:"url"`
+	PublishedAt   time.Time  `json:"published_at"`
+	BodyFetchedAt *time.Time `json:"body_fetched_at"`
+	BodyStatus    string     `json:"body_status"`
+}
+
+type collectionRun struct {
+	Slot               time.Time  `json:"slot"`
+	FinishedAt         *time.Time `json:"finished_at"`
+	IncompleteAccounts []string   `json:"incomplete_accounts"`
+}
+
+func Open(ctx context.Context, databaseURL string) (*Store, error) {
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		return nil, errors.New("invalid article database configuration")
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, errors.New("could not reach article database")
+	}
+	if err := migrate(ctx, pool); err != nil {
+		pool.Close()
+		return nil, errors.New("could not migrate article database")
+	}
+	return &Store{pool: pool}, nil
+}
+
+func (s *Store) Close() { s.pool.Close() }
+
+func migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLock); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS race_mcp_article_migrations
+			(version integer PRIMARY KEY)`); err != nil {
+			return err
+		}
+		var applied bool
+		err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM race_mcp_article_migrations WHERE version=1)").Scan(&applied)
+		if err != nil || applied {
+			return err
+		}
+		if _, err := tx.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "INSERT INTO race_mcp_article_migrations (version) VALUES (1)")
+		return err
+	})
+}
+
+func (s *Store) claim(ctx context.Context, slot time.Time) (bool, error) {
+	var claimed bool
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", collectionLock); err != nil {
+			return err
+		}
+		// An interrupted slot is never replayed. Other slots can start once
+		// the previous worker's bounded collection and shutdown window expires.
+		tag, err := tx.Exec(ctx, `INSERT INTO race_mcp_article_runs (slot)
+			SELECT $1::timestamptz WHERE NOT EXISTS (
+				SELECT 1 FROM race_mcp_article_runs WHERE finished_at IS NULL AND slot >= $2
+			) ON CONFLICT DO NOTHING`, slot, slot.Add(-collectionTimeout-time.Minute))
+		claimed = tag.RowsAffected() == 1
+		return err
+	})
+	return claimed, err
+}
+
+func (s *Store) finish(ctx context.Context, slot time.Time, incomplete []string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE race_mcp_article_runs SET finished_at=now(), incomplete_accounts=$2
+		WHERE slot=$1`, slot, incomplete)
+	return err
+}
+
+func (s *Store) cleanup(ctx context.Context, now time.Time, retention time.Duration) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "DELETE FROM race_mcp_articles WHERE published_at <= $1", now.Add(-retention)); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "DELETE FROM race_mcp_article_runs WHERE slot < $1", now.Add(-7*24*time.Hour))
+		return err
+	})
+}
+
+func (s *Store) savePage(ctx context.Context, items []Article) (int64, error) {
+	var inserted int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		batch := &pgx.Batch{}
+		for _, article := range items {
+			batch.Queue(`INSERT INTO race_mcp_articles (id, account, title, url, published_at)
+				VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+				article.ID, article.Account, article.Title, article.URL, article.PublishedAt).
+				Exec(func(tag pgconn.CommandTag) error {
+					inserted += tag.RowsAffected()
+					return nil
+				})
+		}
+		return tx.SendBatch(ctx, batch).Close()
+	})
+	return inserted, err
+}
+
+type pendingArticle struct {
+	id, url   string
+	published time.Time
+}
+
+func (s *Store) pending(ctx context.Context, cutoff time.Time, accounts []string) ([]pendingArticle, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, url, published_at FROM race_mcp_articles
+		WHERE account=ANY($1) AND published_at>$2 AND body_fetched_at IS NULL AND next_body_attempt<=now()
+		ORDER BY next_body_attempt, published_at DESC LIMIT 250`, accounts, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var pending []pendingArticle
+	for rows.Next() {
+		var p pendingArticle
+		if err := rows.Scan(&p.id, &p.url, &p.published); err != nil {
+			return nil, err
+		}
+		pending = append(pending, p)
+	}
+	return pending, rows.Err()
+}
+
+func (s *Store) saveBody(ctx context.Context, id string, doc articlePage) error {
+	_, err := s.pool.Exec(ctx, `UPDATE race_mcp_articles
+		SET author=$2, publisher=$3, body=$4, body_fetched_at=now(),
+		title=COALESCE(NULLIF($5, ''), title) WHERE id=$1 AND body_fetched_at IS NULL`,
+		id, doc.author, doc.publisher, doc.body, doc.title)
+	return err
+}
+
+func (s *Store) deferBody(ctx context.Context, id string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE race_mcp_articles SET
+		next_body_attempt=now() + (2 ^ LEAST(body_failures, 5)) * interval '1 hour',
+		body_failures=body_failures+1 WHERE id=$1 AND body_fetched_at IS NULL`, id)
+	return err
+}
