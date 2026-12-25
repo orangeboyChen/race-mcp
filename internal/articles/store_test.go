@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/orangeboyChen/race-mcp/internal/testdb"
 	"golang.org/x/time/rate"
+	"gorm.io/gorm"
 )
 
 func openFixture(t *testing.T, dsn string) *Store {
@@ -153,7 +154,8 @@ func TestPostgreSQLCollectionAndRecentArticles(t *testing.T) {
 	if err != nil || missing.id != "" {
 		t.Fatalf("body retry did not back off: %+v %v", missing, err)
 	}
-	if _, err := restarted.pool.Exec(t.Context(), "UPDATE race_mcp_articles SET next_body_attempt=now() WHERE id=$1", second.Articles[0].ID); err != nil {
+	if err := restarted.db.WithContext(t.Context()).Model(&articleRecord{ID: second.Articles[0].ID}).
+		UpdateColumn("next_body_attempt", gorm.Expr("CURRENT_TIMESTAMP")).Error; err != nil {
 		t.Fatal(err)
 	}
 	recoverBody.Store(true)
@@ -173,8 +175,8 @@ func TestPostgreSQLCollectionAndRecentArticles(t *testing.T) {
 	if err := restarted.cleanup(t.Context(), now, config.Retention); err != nil {
 		t.Fatal(err)
 	}
-	var count int
-	if err := restarted.pool.QueryRow(t.Context(), "SELECT count(*) FROM race_mcp_articles").Scan(&count); err != nil || count != 2 {
+	var count int64
+	if err := restarted.db.WithContext(t.Context()).Model(&articleRecord{}).Count(&count).Error; err != nil || count != 2 {
 		t.Fatalf("retention failed: %d %v", count, err)
 	}
 	for _, input := range []recentInput{{Limit: 21}, {Account: "gh_unconfigured"}, {Cursor: "invalid"}} {
@@ -238,11 +240,11 @@ func TestCollectorRunCleansUpAndFetchesBodiesWithoutDiscovery(t *testing.T) {
 	})
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		var n, fetched int
-		if err := store.pool.QueryRow(t.Context(), "SELECT count(*), count(body_fetched_at) FROM race_mcp_articles").Scan(&n, &fetched); err != nil {
+		var rows []articleRecord
+		if err := store.db.WithContext(t.Context()).Select("body_fetched_at").Find(&rows).Error; err != nil {
 			t.Fatal(err)
 		}
-		if n == 1 && fetched == 1 {
+		if len(rows) == 1 && rows[0].BodyFetchedAt != nil {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -270,7 +272,8 @@ func TestPostgreSQLBodyLeaseAndRetryLimit(t *testing.T) {
 	}
 	makeDue := func() {
 		t.Helper()
-		if _, err := store.pool.Exec(t.Context(), "UPDATE race_mcp_articles SET next_body_attempt=now()"); err != nil {
+		if err := store.db.WithContext(t.Context()).Session(&gorm.Session{AllowGlobalUpdate: true}).Model(&articleRecord{}).
+			UpdateColumn("next_body_attempt", gorm.Expr("CURRENT_TIMESTAMP")).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -381,5 +384,132 @@ func TestPostgreSQLCursorIsScopedToOneDiscovery(t *testing.T) {
 	}
 	if !slices.Equal(calls, []string{"", "once", "", "once"}) {
 		t.Fatalf("discovery reused or retried a cursor: %v", calls)
+	}
+}
+
+func TestGORMPageRollsBackWhenAnArticleViolatesPushIdentity(t *testing.T) {
+	store := openFixture(t, testdb.URL(t))
+	now := time.Now()
+	valid := Article{ID: "wechat:valid", Account: "gh_fixture", Title: "Valid fixture", URL: "https://mp.weixin.qq.com/s/Valid", PublishedAt: now}
+	invalid := Article{ID: "wechat:invalid", Account: valid.Account, Title: "Invalid push ordinal", URL: valid.URL, PublishedAt: now,
+		ArticleIndex: 9, pushBiz: "fixture", pushMID: "42"}
+	if inserted, err := store.savePage(t.Context(), []Article{valid, invalid}); err == nil || inserted != 0 || databaseFailure(err) != "23514" {
+		t.Fatalf("expected push constraint failure and transaction rollback: %d %v", inserted, err)
+	}
+	var count int64
+	if err := store.db.WithContext(t.Context()).Model(&articleRecord{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("partial page remained after rollback: %d %v", count, err)
+	}
+}
+
+func TestGORMBodyRollsBackWhenEventCannotBeQueued(t *testing.T) {
+	store := openFixture(t, testdb.URL(t))
+	now := time.Now()
+	article := Article{ID: "wechat:fixture", Account: "gh_fixture", Title: "Fixture", URL: "https://mp.weixin.qq.com/s/Fixture", PublishedAt: now}
+	if _, err := store.savePage(t.Context(), []Article{article}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.WithContext(t.Context()).Create(&subscriptionRecord{
+		ID: "sub_fixture", Binding: "fixture-binding", CallbackURL: "https://events.example.invalid/fixture",
+		Secret: []byte("fixture"), ActiveSince: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.WithContext(t.Context()).Migrator().DropTable(&deliveryRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.saveBody(t.Context(), article.ID, articlePage{body: "Fixture body"}, "fixture-binding"); err == nil {
+		t.Fatal("saved body without its required delivery")
+	}
+	var row articleRecord
+	err := store.db.WithContext(t.Context()).Where(&articleRecord{ID: article.ID}).Take(&row).Error
+	if err != nil || row.BodyFetchedAt != nil || row.Body != "" {
+		t.Fatalf("failed enqueue committed the article body: %+v %v", row, err)
+	}
+}
+
+func TestGORMBackfillsPublisherAcrossKnownLinkVariants(t *testing.T) {
+	store := openFixture(t, testdb.URL(t))
+	const signature = "0123456789abcdef0123456789abcdef"
+	item := listItem{Title: "Fixture", URL: "https://mp.weixin.qq.com/s?__biz=Fixture&mid=42&idx=2",
+		SN: signature, Published: time.Now().In(shanghai).Format(time.DateTime)}
+	original, err := item.article("fixture_handle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.savePage(t.Context(), []Article{original}); err != nil || n != 1 {
+		t.Fatalf("insert fixture: %d %v", n, err)
+	}
+	for _, link := range []string{item.URL + "&scene=4", "https://mp.weixin.qq.com/s/ShortFixture"} {
+		if err := store.db.WithContext(t.Context()).Model(&articleRecord{ID: original.ID}).UpdateColumn("publisher_id", "").Error; err != nil {
+			t.Fatal(err)
+		}
+		item.URL = link
+		variant, err := item.article(original.Account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		variant.PublisherID = "gh_fixture"
+		if n, err := store.savePage(t.Context(), []Article{variant}); err != nil || n != 0 {
+			t.Fatalf("duplicate counted as new metadata: %d %v", n, err)
+		}
+		var rows []articleRecord
+		err = store.db.WithContext(t.Context()).Find(&rows).Error
+		if err != nil || len(rows) != 1 || rows[0].ID != original.ID || rows[0].PublisherID != variant.PublisherID {
+			t.Fatalf("publisher was not filled on the original article: %+v %v", rows, err)
+		}
+	}
+}
+
+func TestGORMStaleBodyRetryDoesNotTouchCompletedArticle(t *testing.T) {
+	store := openFixture(t, testdb.URL(t))
+	article := Article{ID: "wechat:fixture", Account: "gh_fixture", Title: "Fixture",
+		URL: "https://mp.weixin.qq.com/s/Fixture", PublishedAt: time.Now()}
+	if _, err := store.savePage(t.Context(), []Article{article}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.saveBody(t.Context(), article.ID, articlePage{body: "Fixture body"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.deferBody(t.Context(), article.ID); err != nil {
+		t.Fatal(err)
+	}
+	var row articleRecord
+	err := store.db.WithContext(t.Context()).Where(&articleRecord{ID: article.ID}).Take(&row).Error
+	if err != nil || row.BodyFailures != 0 || row.Body != "Fixture body" {
+		t.Fatalf("late retry modified a completed article: %+v %v", row, err)
+	}
+}
+
+func TestGORMDistinguishesQueryErrorsFromMissingArticles(t *testing.T) {
+	store := openFixture(t, testdb.URL(t))
+	ctx := t.Context()
+	now := time.Now()
+	cfg := Config{Accounts: []string{"gh_fixture"}, Retention: 24 * time.Hour}
+	if err := store.db.WithContext(ctx).Migrator().DropTable(&runRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.recent(ctx, cfg, recentInput{}, now); fmt.Sprint(err) != "could not read article collection status" {
+		t.Fatalf("collection status error was not surfaced: %v", err)
+	}
+
+	m := store.db.WithContext(ctx).Migrator()
+	if err := m.DropTable(&deliveryRecord{}, &articleRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.recent(ctx, cfg, recentInput{}, now); fmt.Sprint(err) != "could not read stored articles" {
+		t.Fatalf("article query error was not surfaced: %v", err)
+	}
+	if _, err := store.claimBody(ctx, now.Add(-cfg.Retention), cfg.Accounts); databaseFailure(err) != "42P01" {
+		t.Fatalf("claim query failure was treated as an empty queue: %v", err)
+	}
+	if err := store.deferBody(ctx, "wechat:fixture"); databaseFailure(err) != "42P01" {
+		t.Fatalf("retry query failure was ignored: %v", err)
+	}
+	if err := store.saveBody(ctx, "wechat:fixture", articlePage{body: "fixture"}, ""); databaseFailure(err) != "42P01" {
+		t.Fatalf("body query failure was ignored: %v", err)
+	}
+	if err := store.cleanup(ctx, now, cfg.Retention); databaseFailure(err) != "42P01" {
+		t.Fatalf("retention error was ignored: %v", err)
 	}
 }

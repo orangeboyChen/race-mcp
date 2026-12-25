@@ -16,8 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const articleCreated = "article.created"
@@ -175,7 +176,7 @@ func (e *Events) request(ctx context.Context, method string, raw json.RawMessage
 	sum := sha256.Sum256([]byte(e.binding + "\x00" + articleCreated + "\x00" + p.Delivery.URL))
 	sub := subscription{id: "sub_" + hex.EncodeToString(sum[:]), endpoint: p.Delivery.URL}
 	if unsubscribe {
-		_, err := e.store.pool.Exec(ctx, `DELETE FROM race_mcp_article_subscriptions WHERE id=$1 AND binding=$2`, sub.id, e.binding)
+		err := e.store.db.WithContext(ctx).Where(&subscriptionRecord{ID: sub.id, Binding: e.binding}).Delete(&subscriptionRecord{}).Error
 		if err != nil {
 			return nil, -32603, "Subscription storage unavailable"
 		}
@@ -189,26 +190,20 @@ func (e *Events) request(ctx context.Context, method string, raw json.RawMessage
 		return nil, -32602, "Invalid signing secret or subscription lifetime"
 	}
 	sub.secret = secret
-	var existing []byte
-	err = e.store.pool.QueryRow(ctx, `SELECT secret FROM race_mcp_article_subscriptions
-		WHERE id=$1 AND binding=$2 AND expires_at>now()`, sub.id, e.binding).Scan(&existing)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	var existing subscriptionRecord
+	err = e.store.db.WithContext(ctx).Select("secret").Where(&subscriptionRecord{ID: sub.id, Binding: e.binding}).
+		Where(clause.Gt{Column: "expires_at", Value: gorm.Expr("CURRENT_TIMESTAMP")}).Take(&existing).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, -32603, "Subscription storage unavailable"
 	}
-	if (err != nil || !hmac.Equal(secret, existing)) && !e.verifyCallback(ctx, sub) {
+	if (err != nil || !hmac.Equal(secret, existing.Secret)) && !e.verifyCallback(ctx, sub) {
 		return nil, -32015, "Callback verification failed"
 	}
 	ttl := 24 * time.Hour
 	if p.TTL != nil && *p.TTL < ttl.Milliseconds() {
 		ttl = time.Duration(*p.TTL) * time.Millisecond
 	}
-	var expires time.Time
-	err = e.store.pool.QueryRow(ctx, `INSERT INTO race_mcp_article_subscriptions AS s
-		(id, binding, callback_url, secret, active_since, expires_at)
-		VALUES ($1, $2, $3, $4, now(), now()+make_interval(secs => $5))
-		ON CONFLICT (id) DO UPDATE SET secret=EXCLUDED.secret, expires_at=EXCLUDED.expires_at,
-		active_since=CASE WHEN s.expires_at>now() THEN s.active_since ELSE EXCLUDED.active_since END
-		RETURNING expires_at`, sub.id, e.binding, sub.endpoint, sub.secret, ttl.Seconds()).Scan(&expires)
+	expires, err := e.store.refreshSubscription(ctx, e.binding, sub, ttl)
 	if err != nil {
 		return nil, -32603, "Subscription storage unavailable"
 	}
@@ -244,47 +239,31 @@ func (e *Events) Run(ctx context.Context) {
 	}
 }
 
-func (e *Events) prune(ctx context.Context) error {
-	return pgx.BeginFunc(ctx, e.store.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM race_mcp_article_subscriptions WHERE expires_at<=now()`); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `DELETE FROM race_mcp_article_deliveries d USING race_mcp_article_subscriptions s
-			WHERE d.subscription_id=s.id AND (d.occurred_at<s.active_since OR d.occurred_at<=now()-interval '1 day')`)
-		return err
-	})
-}
+func (e *Events) prune(ctx context.Context) error { return e.store.pruneDeliveries(ctx) }
 
 func (e *Events) deliver(ctx context.Context) (bool, error) {
 	var worked bool
-	err := pgx.BeginFunc(ctx, e.store.pool, func(tx pgx.Tx) error {
-		var sub subscription
-		var articleID, eventID string
-		var payload json.RawMessage
-		var occurred time.Time
-		var attempts int
-		err := tx.QueryRow(ctx, `SELECT s.id,s.callback_url,s.secret,d.article_id,d.event_id,d.occurred_at,d.payload,d.attempts
-			FROM race_mcp_article_deliveries d JOIN race_mcp_article_subscriptions s ON s.id=d.subscription_id
-			JOIN race_mcp_articles a ON a.id=d.article_id
-			WHERE s.binding=$1 AND s.expires_at>now() AND d.next_attempt<=now()
-				AND a.account=ANY($2) AND a.published_at>$3
-				AND d.occurred_at>=s.active_since AND d.occurred_at>now()-interval '1 day'
-			ORDER BY d.next_attempt, d.event_id LIMIT 1 FOR UPDATE OF d,s SKIP LOCKED`, e.binding, e.accounts, time.Now().Add(-e.retention)).
-			Scan(&sub.id, &sub.endpoint, &sub.secret, &articleID, &eventID, &occurred, &payload, &attempts)
-		if errors.Is(err, pgx.ErrNoRows) {
+	err := e.store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now, err := databaseNow(tx)
+		if err != nil {
+			return err
+		}
+		item, err := nextDelivery(tx, e.binding, e.accounts, e.retention, now)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
 		worked = true
+		sub := subscription{id: item.Subscription.ID, endpoint: item.Subscription.CallbackURL, secret: item.Subscription.Secret}
 		body, err := json.Marshal(map[string]any{
-			"eventId": eventID, "name": articleCreated, "timestamp": occurred.UTC(), "data": payload, "cursor": nil,
+			"eventId": item.EventID, "name": articleCreated, "timestamp": item.OccurredAt.UTC(), "data": item.Payload, "cursor": nil,
 		})
 		if err != nil {
 			return err
 		}
-		response, outcome := e.post(ctx, sub, eventID, body)
+		response, outcome := e.post(ctx, sub, item.EventID, body)
 		var status int
 		if response != nil {
 			status = response.StatusCode
@@ -294,25 +273,22 @@ func (e *Events) deliver(ctx context.Context) (bool, error) {
 		if status != http.StatusGone && (status < 200 || status >= 300) && ctx.Err() == nil {
 			level = slog.LevelError
 		}
-		e.logger.Log(ctx, level, "article callback delivery", "article_id", articleID,
-			"http_status", status, "outcome", outcome, "attempt", attempts+1)
+		e.logger.Log(ctx, level, "article callback delivery", "article_id", item.ArticleID,
+			"http_status", status, "outcome", outcome, "attempt", item.Attempts+1)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if status == http.StatusGone {
-			_, err = tx.Exec(ctx, `DELETE FROM race_mcp_article_subscriptions WHERE id=$1`, sub.id)
-			return err
+			return tx.Delete(&item.Subscription).Error
 		}
 		retry := (status == 0 && outcome != "callback_not_allowed" && outcome != "address_rejected") ||
 			status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
-		if !retry || attempts >= 5 {
-			_, err = tx.Exec(ctx, `DELETE FROM race_mcp_article_deliveries WHERE subscription_id=$1 AND article_id=$2`, sub.id, articleID)
-			return err
+		if !retry || item.Attempts >= 5 {
+			return tx.Delete(&item).Error
 		}
-		_, err = tx.Exec(ctx, `UPDATE race_mcp_article_deliveries
-			SET attempts=attempts+1, next_attempt=now()+make_interval(secs => $3)
-			WHERE subscription_id=$1 AND article_id=$2`, sub.id, articleID, (time.Minute << attempts).Seconds())
-		return err
+		return tx.Model(&item).UpdateColumns(map[string]any{
+			"attempts": item.Attempts + 1, "next_attempt": now.Add(time.Minute << item.Attempts),
+		}).Error
 	})
 	return worked, err
 }

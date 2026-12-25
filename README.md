@@ -71,7 +71,7 @@ Search returns `total`, `sorted_by`, `queried_years` and an optional `next_offse
 
 ## Optional WeChat article feed
 
-Set `RACE_DATABASE_URL` to a PostgreSQL connection string, `WX_RANK_TOKEN` to the wxrank API key, and `WX_RANK_ACCOUNTS` to a comma-separated list of up to 20 WeChat account IDs. Prefer immutable original account IDs, which often begin with `gh` or `wxid`. Public WeChat handles can change and serve as configuration labels. Keep these settings and the schedule identical across replicas sharing a database. The application applies its own migrations at startup. The database role needs permission to create and use its tables.
+Set `RACE_DATABASE_URL` to a PostgreSQL connection string, `WX_RANK_TOKEN` to the wxrank API key, and `WX_RANK_ACCOUNTS` to a comma-separated list of up to 20 WeChat account IDs. Prefer immutable original account IDs, which often begin with `gh` or `wxid`. Public WeChat handles can change and serve as configuration labels. Keep these settings and the schedule identical across replicas sharing a database. The application applies its versioned GORM migrations at startup. Existing migration records and article data carry over. The database role needs permission to create and use its tables.
 
 | Setting | Default | Behavior |
 | --- | --- | --- |

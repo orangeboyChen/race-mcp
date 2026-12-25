@@ -20,11 +20,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/orangeboyChen/race-mcp/internal/testdb"
 	"golang.org/x/time/rate"
+	"gorm.io/gorm"
 )
 
 func TestArticleEventNegotiationAndDelivery(t *testing.T) {
@@ -189,8 +189,8 @@ func TestArticleEventNegotiationAndDelivery(t *testing.T) {
 	if renewed := subscribe(endpoint); len(renewed["result"]) == 0 || verifications.Load() != 3 {
 		t.Fatalf("renewal unexpectedly challenged or a redirect was followed: %s, %d", renewed, verifications.Load())
 	}
-	if _, err := store.pool.Exec(t.Context(), `UPDATE race_mcp_article_subscriptions
-		SET active_since=now()-interval '1 hour' WHERE id=$1`, subscribed.ID); err != nil {
+	if err := store.db.WithContext(t.Context()).Model(&subscriptionRecord{ID: subscribed.ID}).
+		UpdateColumn("active_since", time.Now().Add(-time.Hour)).Error; err != nil {
 		t.Fatal(err)
 	}
 
@@ -216,8 +216,8 @@ func TestArticleEventNegotiationAndDelivery(t *testing.T) {
 			}
 		}
 	}
-	var pending int
-	if err := store.pool.QueryRow(t.Context(), "SELECT count(*) FROM race_mcp_article_deliveries").Scan(&pending); err != nil || pending != 1 {
+	var pending int64
+	if err := store.db.WithContext(t.Context()).Model(&deliveryRecord{}).Count(&pending).Error; err != nil || pending != 1 {
 		t.Fatalf("historic replay or duplicate event: %d %v", pending, err)
 	}
 	if worked, err := otherKey.deliver(t.Context()); worked || err != nil {
@@ -251,7 +251,8 @@ func TestArticleEventNegotiationAndDelivery(t *testing.T) {
 	if worked, err := peer.deliver(t.Context()); worked || err != nil {
 		t.Fatalf("delivery did not back off: %t %v", worked, err)
 	}
-	if _, err := store.pool.Exec(t.Context(), "UPDATE race_mcp_article_deliveries SET next_attempt=now()"); err != nil {
+	if err := store.db.WithContext(t.Context()).Session(&gorm.Session{AllowGlobalUpdate: true}).Model(&deliveryRecord{}).
+		UpdateColumn("next_attempt", gorm.Expr("CURRENT_TIMESTAMP")).Error; err != nil {
 		t.Fatal(err)
 	}
 	if worked, err := peer.deliver(t.Context()); !worked || err != nil {
@@ -275,8 +276,8 @@ func TestArticleEventNegotiationAndDelivery(t *testing.T) {
 	_, unsubscribed := rpc("events/unsubscribe", "", map[string]any{
 		"_meta": meta, "name": articleCreated, "delivery": map[string]string{"url": endpoint},
 	}, true)
-	var remaining int
-	if err := store.pool.QueryRow(t.Context(), "SELECT count(*) FROM race_mcp_article_subscriptions").Scan(&remaining); err != nil ||
+	var remaining int64
+	if err := store.db.WithContext(t.Context()).Model(&subscriptionRecord{}).Count(&remaining).Error; err != nil ||
 		remaining != 0 || len(unsubscribed["result"]) == 0 {
 		t.Fatalf("unsubscribe failed: %v %d %v", unsubscribed, remaining, err)
 	}
@@ -328,15 +329,17 @@ func TestArticleEventTerminalDeliveryAndPrune(t *testing.T) {
 		{"gone", "gone", now.Add(time.Hour), 0},
 		{"exhausted", "exhausted", now.Add(time.Hour), 5},
 	} {
-		_, err := store.pool.Exec(t.Context(), `INSERT INTO race_mcp_article_subscriptions
-			(id,binding,callback_url,secret,active_since,expires_at) VALUES ($1,$2,$3,'fixture',$4,$5)`,
-			fixture.id, events.binding, "https://events.example.invalid/"+fixture.path, now.Add(-2*time.Hour), fixture.expires)
+		err := store.db.WithContext(t.Context()).Create(&subscriptionRecord{
+			ID: fixture.id, Binding: events.binding, CallbackURL: "https://events.example.invalid/" + fixture.path,
+			Secret: []byte("fixture"), ActiveSince: now.Add(-2 * time.Hour), ExpiresAt: fixture.expires,
+		}).Error
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = store.pool.Exec(t.Context(), `INSERT INTO race_mcp_article_deliveries
-			(subscription_id,article_id,event_id,payload,attempts) VALUES ($1,$2,$1,'{}',$3)`,
-			fixture.id, article.ID, fixture.attempts)
+		err = store.db.WithContext(t.Context()).Create(&deliveryRecord{
+			SubscriptionID: fixture.id, ArticleID: article.ID, EventID: fixture.id,
+			Payload: json.RawMessage("{}"), Attempts: fixture.attempts,
+		}).Error
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -364,9 +367,11 @@ func TestArticleEventTerminalDeliveryAndPrune(t *testing.T) {
 	if err := events.prune(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	var subscriptions, deliveries int
-	err := store.pool.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM race_mcp_article_subscriptions),
-		(SELECT count(*) FROM race_mcp_article_deliveries)`).Scan(&subscriptions, &deliveries)
+	var subscriptions, deliveries int64
+	if err := store.db.WithContext(t.Context()).Model(&subscriptionRecord{}).Count(&subscriptions).Error; err != nil {
+		t.Fatal(err)
+	}
+	err := store.db.WithContext(t.Context()).Model(&deliveryRecord{}).Count(&deliveries).Error
 	if err != nil || subscriptions != 1 || deliveries != 0 {
 		t.Fatalf("terminal cleanup left invalid state: subscriptions=%d deliveries=%d err=%v", subscriptions, deliveries, err)
 	}
@@ -444,10 +449,10 @@ func TestArticleEventWaitsForPublication(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	publishedAt := now.Add(10 * time.Minute)
 	articleID := hashedArticleID("/s/Future")
-	_, err := store.pool.Exec(t.Context(), `INSERT INTO race_mcp_article_subscriptions
-		(id,binding,callback_url,secret,active_since,expires_at)
-		VALUES ('sub_fixture',$1,'https://events.example.invalid/callback','fixture',$2,$3)`,
-		e.binding, now.Add(-time.Minute), now.Add(time.Hour))
+	err := store.db.WithContext(t.Context()).Create(&subscriptionRecord{
+		ID: "sub_fixture", Binding: e.binding, CallbackURL: "https://events.example.invalid/callback",
+		Secret: []byte("fixture"), ActiveSince: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour),
+	}).Error
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,10 +471,10 @@ func TestArticleEventWaitsForPublication(t *testing.T) {
 	}
 	collector.fetchMissing(t.Context())
 
-	var occurred, next time.Time
-	err = store.pool.QueryRow(t.Context(), `SELECT occurred_at,next_attempt FROM race_mcp_article_deliveries WHERE article_id=$1`, articleID).Scan(&occurred, &next)
-	if err != nil || !occurred.Equal(publishedAt) || !next.Equal(publishedAt) {
-		t.Fatalf("expected a queued event at publication %s, got occurred=%s next=%s err=%v", publishedAt, occurred, next, err)
+	var queued deliveryRecord
+	err = store.db.WithContext(t.Context()).Where(&deliveryRecord{ArticleID: articleID}).Take(&queued).Error
+	if err != nil || !queued.OccurredAt.Equal(publishedAt) || !queued.NextAttempt.Equal(publishedAt) {
+		t.Fatalf("expected a queued event at publication %s, got occurred=%s next=%s err=%v", publishedAt, queued.OccurredAt, queued.NextAttempt, err)
 	}
 	var callbacks int
 	e.client.Transport = fixtureTransport(func(*http.Request) (*http.Response, error) {
@@ -481,12 +486,11 @@ func TestArticleEventWaitsForPublication(t *testing.T) {
 	}
 	// Move the publication and delivery times back in this fixture to exercise
 	// the worker when publication is due, without sleeping.
-	err = pgx.BeginFunc(t.Context(), store.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(t.Context(), `UPDATE race_mcp_articles SET published_at=$1 WHERE id=$2`, now, articleID); err != nil {
+	err = store.db.WithContext(t.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&articleRecord{ID: articleID}).UpdateColumn("published_at", now).Error; err != nil {
 			return err
 		}
-		_, err := tx.Exec(t.Context(), `UPDATE race_mcp_article_deliveries SET occurred_at=$1, next_attempt=$1 WHERE article_id=$2`, now, articleID)
-		return err
+		return tx.Model(&queued).UpdateColumns(map[string]any{"occurred_at": now, "next_attempt": now}).Error
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -523,5 +527,27 @@ func TestCallbackTransportFailuresAreClassified(t *testing.T) {
 				t.Fatalf("unexpected diagnostic: %s", logs.String())
 			}
 		})
+	}
+}
+
+func TestGORMExpiredSubscriptionRefreshStartsNewWindow(t *testing.T) {
+	store := openFixture(t, testdb.URL(t))
+	ctx := t.Context()
+	start := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	const secret = "original-fixture"
+	row := subscriptionRecord{ID: "sub_fixture", Binding: "fixture-binding", CallbackURL: "https://events.example.invalid/callback",
+		ActiveSince: start, ExpiresAt: start.Add(time.Hour), Secret: []byte(secret)}
+	if err := store.db.WithContext(ctx).Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	sub := subscription{id: row.ID, endpoint: row.CallbackURL, secret: []byte("updated-fixture")}
+	expires, err := store.refreshSubscription(ctx, row.Binding, sub, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var current subscriptionRecord
+	if err := store.db.WithContext(ctx).Where(&subscriptionRecord{ID: row.ID}).Take(&current).Error; err != nil ||
+		!current.ActiveSince.After(start.Add(time.Hour)) || !current.ExpiresAt.Equal(expires) || string(current.Secret) != string(sub.secret) {
+		t.Fatalf("expired subscription carried over invalid state: %+v %v", current, err)
 	}
 }
