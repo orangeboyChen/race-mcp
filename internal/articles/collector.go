@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,32 +14,47 @@ import (
 const discoveryTimeout = 5 * time.Minute
 
 type Collector struct {
-	config  Config
-	store   *Store
-	sources sources
-	logger  *slog.Logger
+	config       Config
+	store        *Store
+	sources      sources
+	logger       *slog.Logger
+	eventBinding string
 }
 
-func NewCollector(cfg Config, store *Store, logger *slog.Logger) *Collector {
-	return &Collector{config: cfg, store: store, sources: newSources(cfg.Token), logger: logger}
+func NewCollector(cfg Config, store *Store, logger *slog.Logger, events *Events) *Collector {
+	c := &Collector{config: cfg, store: store, sources: newSources(cfg.Token), logger: logger}
+	if events != nil {
+		c.eventBinding = events.binding
+	}
+	return c
 }
 
 func (c *Collector) Run(ctx context.Context) {
+	startupSlot := time.Now().UTC().Truncate(time.Minute)
+	// Decide whether the store is fresh before startup retention can empty it.
+	initial := ctx.Err() == nil && !c.config.scheduled(startupSlot) && c.claimSlot(ctx, startupSlot, true)
 	wakeBodies := make(chan struct{}, 1)
 	var workers sync.WaitGroup
 	workers.Go(func() { c.cleanupLoop(ctx) })
 	workers.Go(func() { c.bodyLoop(ctx, wakeBodies) })
 	defer workers.Wait()
 	for ctx.Err() == nil {
-		now := time.Now()
-		if c.runSlot(ctx, now) {
+		var collected bool
+		if initial {
+			c.collect(ctx, startupSlot)
+			initial = false
+			collected = true
+		} else {
+			collected = c.runSlot(ctx, time.Now())
+		}
+		if collected {
 			select {
 			case wakeBodies <- struct{}{}:
 			default:
 			}
 		}
 		// Recompute wall-clock time after work so delays never trigger a missed slot.
-		now = time.Now()
+		now := time.Now()
 		timer := time.NewTimer(time.Until(now.Truncate(time.Minute).Add(time.Minute)))
 		select {
 		case <-ctx.Done():
@@ -69,16 +85,25 @@ func (c *Collector) runSlot(ctx context.Context, now time.Time) bool {
 		return false
 	}
 	slot := now.Truncate(time.Minute).UTC()
+	if !c.claimSlot(ctx, slot, false) {
+		return false
+	}
+	c.collect(ctx, slot)
+	return true
+}
+
+func (c *Collector) claimSlot(ctx context.Context, slot time.Time, initial bool) bool {
 	claimCtx, cancelClaim := context.WithTimeout(ctx, 5*time.Second)
-	claimed, err := c.store.claim(claimCtx, slot)
+	claimed, err := c.store.claim(claimCtx, slot, initial)
 	cancelClaim()
 	if err != nil {
 		c.logger.Error("could not claim article collection slot", "slot", slot)
 		return false
 	}
-	if !claimed {
-		return false
-	}
+	return claimed
+}
+
+func (c *Collector) collect(ctx context.Context, slot time.Time) {
 	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, discoveryTimeout)
 	incomplete := make([]string, 0)
 	// wxrank documents a limit of five requests per second.
@@ -95,7 +120,6 @@ func (c *Collector) runSlot(ctx context.Context, now time.Time) bool {
 	if err := c.store.finish(finishCtx, slot, incomplete); err != nil {
 		c.logger.Error("could not record article collection completion", "slot", slot)
 	}
-	return true
 }
 
 func (c *Collector) discoverAccount(ctx context.Context, limiter *rate.Limiter, account string) error {
@@ -112,6 +136,13 @@ func (c *Collector) discoverAccount(ctx context.Context, limiter *rate.Limiter, 
 		}
 		now := time.Now()
 		cutoff := now.Add(-c.config.Retention)
+		publisherID := strings.TrimSpace(page.WXID)
+		if !accountID.MatchString(publisherID) {
+			publisherID = ""
+			if originalAccountID.MatchString(account) {
+				publisherID = account
+			}
+		}
 		items := make([]Article, 0, len(page.Items))
 		hasExpired := false
 		for _, item := range page.Items {
@@ -124,6 +155,7 @@ func (c *Collector) discoverAccount(ctx context.Context, limiter *rate.Limiter, 
 				hasExpired = true
 				continue
 			}
+			article.PublisherID = publisherID
 			items = append(items, article)
 		}
 		var inserted int64
@@ -192,7 +224,7 @@ func (c *Collector) fetchMissing(ctx context.Context) {
 			}
 			continue
 		}
-		if err := c.store.saveBody(ctx, p.id, doc); err != nil {
+		if err := c.store.saveBody(ctx, p.id, doc, c.eventBinding); err != nil {
 			c.logger.Error("could not save article body", "article_id", p.id)
 		}
 	}

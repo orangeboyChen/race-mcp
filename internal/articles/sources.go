@@ -101,7 +101,7 @@ func (s sources) discover(ctx context.Context, account, cursor string) (listPage
 		len(response.Data.Cursor) > 2048 {
 		return listPage{}, errors.New("invalid wxrank list data")
 	}
-	if strings.HasPrefix(strings.ToLower(account), "gh_") && response.Data.WXID != "" &&
+	if originalAccountID.MatchString(account) && response.Data.WXID != "" &&
 		!strings.EqualFold(response.Data.WXID, account) {
 		return listPage{}, errors.New("wxrank returned an unexpected account ID")
 	}

@@ -10,6 +10,7 @@ import (
 )
 
 var accountID = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
+var originalAccountID = regexp.MustCompile("(?i)^(gh|wxid)_[a-z0-9_-]+$")
 
 // Current WeChat publication and schedule times use China Standard Time (UTC+08:00).
 var shanghai = time.FixedZone("Asia/Shanghai", 8*60*60)

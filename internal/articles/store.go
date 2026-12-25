@@ -2,6 +2,7 @@ package articles
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"errors"
 	"time"
@@ -16,6 +17,15 @@ var schema string
 
 //go:embed push_identity.sql
 var pushIdentitySchema string
+
+//go:embed initial_discovery.sql
+var initialDiscoverySchema string
+
+//go:embed events.sql
+var eventsSchema string
+
+//go:embed publisher_identity.sql
+var publisherIdentitySchema string
 
 const (
 	migrationLock  int64 = 91605034232601
@@ -32,6 +42,7 @@ type Article struct {
 	Title         string     `json:"title"`
 	Author        string     `json:"author"`
 	Publisher     string     `json:"publisher"`
+	PublisherID   string     `json:"publisher_id"`
 	Body          string     `json:"body"`
 	URL           string     `json:"url"`
 	PublishedAt   time.Time  `json:"published_at"`
@@ -75,7 +86,7 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 			(version integer PRIMARY KEY)`); err != nil {
 			return err
 		}
-		for i, ddl := range []string{schema, pushIdentitySchema} {
+		for i, ddl := range []string{schema, pushIdentitySchema, initialDiscoverySchema, eventsSchema, publisherIdentitySchema} {
 			version := i + 1
 			var applied bool
 			err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM race_mcp_article_migrations WHERE version=$1)", version).Scan(&applied)
@@ -96,11 +107,25 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	})
 }
 
-func (s *Store) claim(ctx context.Context, slot time.Time) (bool, error) {
+func (s *Store) claim(ctx context.Context, slot time.Time, initial bool) (bool, error) {
 	var claimed bool
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", collectionLock); err != nil {
 			return err
+		}
+		if initial {
+			// The startup decision survives an empty response, failure and retention cleanup.
+			var eligible bool
+			err := tx.QueryRow(ctx, `WITH first_start AS (
+					INSERT INTO race_mcp_article_initial_discovery (singleton) VALUES (true)
+					ON CONFLICT DO NOTHING RETURNING singleton
+				)
+				SELECT EXISTS (SELECT 1 FROM first_start)
+					AND NOT EXISTS (SELECT 1 FROM race_mcp_articles)
+					AND NOT EXISTS (SELECT 1 FROM race_mcp_article_runs)`).Scan(&eligible)
+			if err != nil || !eligible {
+				return err
+			}
 		}
 		// An interrupted slot is never replayed. Other slots can start once
 		// the previous worker's bounded collection and shutdown window expires.
@@ -109,9 +134,15 @@ func (s *Store) claim(ctx context.Context, slot time.Time) (bool, error) {
 				SELECT 1 FROM race_mcp_article_runs WHERE finished_at IS NULL AND slot >= $2
 			) ON CONFLICT DO NOTHING`, slot, slot.Add(-discoveryTimeout-time.Minute))
 		claimed = tag.RowsAffected() == 1
+		if err != nil || !claimed || initial {
+			return err
+		}
+		// A scheduled run can supply the initial discovery in the same transaction.
+		_, err = tx.Exec(ctx, `INSERT INTO race_mcp_article_initial_discovery (singleton)
+			VALUES (true) ON CONFLICT DO NOTHING`)
 		return err
 	})
-	return claimed, err
+	return claimed && err == nil, err
 }
 
 func (s *Store) finish(ctx context.Context, slot time.Time, incomplete []string) error {
@@ -146,19 +177,27 @@ func (s *Store) savePage(ctx context.Context, items []Article) (int64, error) {
 							WHERE push_biz=$6 AND push_mid=$7 AND article_index=$8)
 					RETURNING id
 				)
-				INSERT INTO race_mcp_articles (id, account, title, url, published_at, push_biz, push_mid, article_index, source_sn)
-				SELECT $1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), NULLIF($8, 0), NULLIF($9, '')
+				INSERT INTO race_mcp_articles (id, account, title, url, published_at, push_biz, push_mid, article_index, source_sn, publisher_id)
+				SELECT $1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), NULLIF($8, 0), NULLIF($9, ''), $11
 				WHERE NOT EXISTS (SELECT 1 FROM promoted)
 					AND NOT ($8=0 AND $9<>'' AND EXISTS (
 						SELECT 1 FROM race_mcp_articles WHERE source_sn=$9 AND article_index IS NOT NULL
 					))
 				ON CONFLICT DO NOTHING`,
 				article.ID, article.Account, article.Title, article.URL, article.PublishedAt,
-				article.pushBiz, article.pushMID, article.ArticleIndex, article.sourceSN, article.fallbackID).
+				article.pushBiz, article.pushMID, article.ArticleIndex, article.sourceSN, article.fallbackID, article.PublisherID).
 				Exec(func(tag pgconn.CommandTag) error {
 					inserted += tag.RowsAffected()
 					return nil
 				})
+			if article.PublisherID != "" {
+				// Fill missing publisher IDs on known articles without treating
+				// a metadata update as a new article for pagination.
+				batch.Queue(`UPDATE race_mcp_articles SET publisher_id=$1 WHERE publisher_id=''
+					AND account=$2 AND (id=$3 OR (push_biz=$4 AND push_mid=$5 AND article_index=$6)
+						OR ($6=0 AND $7<>'' AND source_sn=$7))`,
+					article.PublisherID, article.Account, article.ID, article.pushBiz, article.pushMID, article.ArticleIndex, article.sourceSN)
+			}
 		}
 		return tx.SendBatch(ctx, batch).Close()
 	})
@@ -189,11 +228,24 @@ func (s *Store) claimBody(ctx context.Context, cutoff time.Time, accounts []stri
 	return p, err
 }
 
-func (s *Store) saveBody(ctx context.Context, id string, doc articlePage) error {
-	_, err := s.pool.Exec(ctx, `UPDATE race_mcp_articles
-		SET author=$2, publisher=$3, body=$4, body_fetched_at=now(),
-		title=COALESCE(NULLIF($5, ''), title) WHERE id=$1 AND body_fetched_at IS NULL`,
-		id, doc.author, doc.publisher, doc.body, doc.title)
+func (s *Store) saveBody(ctx context.Context, id string, doc articlePage, eventBinding string) error {
+	// Only the first body write can enqueue an event. Metadata discovery and
+	// subsequent body attempts cannot emit a second event for the same article.
+	// Discovery accepts a small future time window. Hold those deliveries
+	// until publication instead of dropping them when the body arrives early.
+	_, err := s.pool.Exec(ctx, `WITH saved AS (
+			UPDATE race_mcp_articles SET author=$2, publisher=$3, body=$4, body_fetched_at=now(),
+			title=COALESCE(NULLIF($5, ''), title) WHERE id=$1 AND body_fetched_at IS NULL
+			RETURNING id, account, publisher, publisher_id, title, published_at, url
+		)
+		INSERT INTO race_mcp_article_deliveries (subscription_id, article_id, event_id, occurred_at, next_attempt, payload)
+		SELECT sub.id, a.id, $7, GREATEST(now(), a.published_at), GREATEST(now(), a.published_at), jsonb_build_object(
+			'article_id', a.id, 'account', a.account, 'publisher', a.publisher, 'publisher_id', a.publisher_id,
+			'title', a.title, 'published_at', a.published_at, 'source_url', a.url)
+		FROM saved a JOIN race_mcp_article_subscriptions sub ON sub.binding=$6
+			AND sub.active_since<a.published_at AND sub.expires_at>now()
+		WHERE $6<>''
+		ON CONFLICT DO NOTHING`, id, doc.author, doc.publisher, doc.body, doc.title, eventBinding, "evt_"+rand.Text())
 	return err
 }
 
