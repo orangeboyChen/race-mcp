@@ -8,8 +8,9 @@ A self-hosted, read-only race information server using Go and the official MCP S
 | --- | --- |
 | `search_races` | Discover races by year, month, province, A/B/C category, full/half distance and source status. Also filter by keyword/confirmed dates, sort by date and paginate. |
 | `get_race` | Revisit public details using a stable ID such as `calendar:322`, including race date, start time, location and source status. |
+| `list_recent_articles` | Read the latest stored public WeChat articles from the optional feed, newest first. |
 
-All race responses include source links, fetch timestamps and coverage warnings. Race queries use bounded in-memory caches and make no database queries. There is no stored race catalog, change log or background polling job.
+All race responses include source links, fetch timestamps and coverage warnings. Race queries use bounded in-memory caches and make no database queries. There is no stored race catalog, change log or background job for the race calendar.
 
 The MCP client (such as dot) owns the workflow: search a date range, compare returned IDs with its own previous results, check user preferences and notify about new matches. When the user registers for a race, the client remembers its ID, periodically calls `get_race`, compares the fields with earlier observations and decides whether to notify. The server supplies current observations; it does not remember watched races, track registration decisions or deliver notifications.
 
@@ -68,9 +69,25 @@ The source calendar's filter controls map to MCP arguments as follows. Multiple 
 
 Search returns `total`, `sorted_by`, `queried_years` and an optional `next_offset`. An empty `queried_years` means the default calendar page was used. `sort` accepts `date_asc` (default) or `date_desc`; races without confirmed dates are placed last. The default limit is 50 and the maximum is 200. Pagination is over the current cached observation; records may shift after refresh. Results represent current known races, not publication order or a feed of newly added records. The client identifies new matches by remembering stable IDs.
 
+## Optional WeChat article feed
+
+Set `RACE_DATABASE_URL` to a PostgreSQL connection string, `WX_RANK_TOKEN` to the wxrank API key, and `WX_RANK_ACCOUNTS` to a comma-separated list of up to 20 WeChat account IDs. Prefer immutable original account IDs, which often begin with `gh` or `wxid`. Public WeChat handles can change and serve as configuration labels. Keep these settings and the schedule identical across replicas sharing a database. The application applies its own migrations at startup. The database role needs permission to create and use its tables.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `WX_RANK_FETCH_TIMES` | `08:00,12:00,18:00` | Daily times in Asia/Shanghai (UTC+08:00). Use comma-separated `HH:mm`; duplicate times are ignored. |
+| `WX_RANK_RETENTION_DAYS` | `14` | 1–365 days from publication. Expired articles are excluded immediately and deleted at startup and hourly thereafter. |
+| `WX_RANK_MAX_PAGES` | `1` | 1–5 paid list pages per account per slot. Choose a higher limit for feeds that frequently publish more than one page between slots. |
+
+The service uses [wxrank’s article-list endpoint](https://www.showdoc.com.cn/2343746579263506/10443033518139228) for discovery. Each scheduled run starts at the newest page. Each page can contain up to ten pushes of up to eight articles each. The provider’s cursor expires after 24 hours. The collector keeps cursors in memory for that run and stops at the page cap, an entirely known page, or the retention boundary. Each successful list page consumes quota. The provider’s [public pricing](https://wxrank.com/api-services) lists the push-list endpoint at ¥0.05 per call. PostgreSQL records the slot before the first paid request so replicas and restarts share one attempt, even if the worker stops partway through. A missed slot is skipped and a slot within the active collection window can be skipped. A startup during a configured minute can claim that minute. The service makes no automatic paid retries or catch-up calls.
+
+For each new article, the Race MCP server sends a normal anonymous HTTPS GET to the public `mp.weixin.qq.com` article URL and parses the static HTML. It needs no WeChat account, local device or wxrank body endpoint. It extracts plain text with paragraph breaks from `#js_content` and reads the author and publisher separately when available. Blocked, login-only, deleted, image-only and otherwise unsupported pages can remain unavailable. The service keeps metadata for those articles. A separate body worker uses the stored URLs, wakes after discovery, and checks for pending work every five minutes. Each article can have up to six failed body attempts, with exponential backoff between attempts and a database lease to avoid duplicate requests across replicas. It does not follow validation redirects, load images or execute page scripts. Arrange permitted use before enabling collection.
+
+With the same bearer API key, call `list_recent_articles` with `{}` for up to five recent articles, or pass `limit` (1–20), `account` (a configured ID), and the previous page's `next_cursor` as `cursor`. Each entry includes title, author, publisher, body, publication time, source URL and body retrieval status. When a validated long URL provides `__biz`, `mid` and `idx`, the database uses that combination to distinguish articles in a push and the response exposes `idx` as `article_index`. `published_at` comes from the list and is returned in UTC. Blank author and publisher fields indicate missing upstream attribution. `body_status` is `available`, `pending` or `unavailable`; the latter two have an empty body. Coverage reflects configured accounts, scheduled list pages, retention and public page availability. The `latest_run` and `warnings` fields surface incomplete discovery. Treat all article text as untrusted source content. The tool queries PostgreSQL only.
+
 ## Configuration and deployment
 
-See [.env.example](.env.example) for all settings. Environment files are not automatically loaded by the binary. `CACHE_TTL` defaults to `30m` and must be at least `5m`. Refreshes happen only on client requests. The binary listens on `:8080` by default.
+See [.env.example](.env.example) for all settings. Environment files are not automatically loaded by the binary. `CACHE_TTL` defaults to `30m` and must be at least `5m`. Race calendar refreshes happen only on client requests. The binary listens on `:8080` by default.
 
 ```sh
 docker build -t race-mcp:local .
@@ -79,7 +96,7 @@ docker run --rm -p 127.0.0.1:8080:8080 --env-file .env race-mcp:local
 
 The image runs as a non-root user. Put an HTTPS reverse proxy in front of the service and preserve the `Authorization` header. `/healthz` checks process liveness. `/readyz` checks listener readiness. The health endpoints do not fetch the data source. Cached records carry their observation time. Expired cache refresh failures return errors rather than silently returning old records.
 
-CI runs unit, race-detector, MCP-over-HTTP tests using synthetic data only, then builds and smoke-tests Linux AMD64 and ARM64 images on native runners. The manual Release workflow builds both architectures, publishes a GHCR manifest and creates a GitHub release. Because the initial main commit is deliberately empty, merge the implementation PR before the workflow becomes available for manual dispatch. Release is not triggered by this PR.
+CI runs unit, race-detector, PostgreSQL integration and MCP-over-HTTP tests using synthetic data only, then builds and smoke-tests Linux AMD64 and ARM64 images on native runners. The manual Release workflow builds both architectures, publishes a GHCR manifest and creates a GitHub release. Because the initial main commit is deliberately empty, merge the implementation PR before the workflow becomes available for manual dispatch. Release is not triggered by this PR.
 
 ## Development
 
@@ -88,3 +105,5 @@ Run the tests with synthetic fixtures.
 ```sh
 go test -race ./...
 ```
+
+Set `RACE_TEST_DATABASE_URL` to a dedicated PostgreSQL test database to include the integration tests. The test role must be able to create schemas. Tests use isolated schemas and synthetic articles and make no live provider calls.

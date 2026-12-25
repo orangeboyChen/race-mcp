@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/orangeboyChen/race-mcp/internal/articles"
 	"github.com/orangeboyChen/race-mcp/internal/races"
+	"github.com/orangeboyChen/race-mcp/internal/testdb"
 )
 
 func TestConfig(t *testing.T) {
@@ -111,7 +114,7 @@ func (bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 func TestMCPOverHTTP(t *testing.T) {
-	h, s := handler(config{BearerToken: "fixture"})
+	h, s := handler(config{BearerToken: "fixture"}, nil)
 	s.Provider = fixtureProvider{}
 	for _, path := range []string{"/healthz", "/readyz", "/mcp"} {
 		w := httptest.NewRecorder()
@@ -169,7 +172,7 @@ func TestMCPOverHTTP(t *testing.T) {
 }
 
 func TestMCPRequiresBearerKey(t *testing.T) {
-	h, _ := handler(config{BearerToken: "fixture"})
+	h, _ := handler(config{BearerToken: "fixture"}, nil)
 	for _, keys := range [][]string{nil, {"Bearer wrong"}, {"Bearer fixture", "Bearer fixture"}} {
 		r := httptest.NewRequest("POST", "/mcp", nil)
 		for _, key := range keys {
@@ -180,5 +183,126 @@ func TestMCPRequiresBearerKey(t *testing.T) {
 		if w.Code != http.StatusUnauthorized {
 			t.Fatalf("unexpected HTTP status %d", w.Code)
 		}
+	}
+}
+
+func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
+	dsn := testdb.URL(t)
+	cfg, err := fromEnv(func(key string) string {
+		return map[string]string{
+			"MCP_BEARER_TOKEN":  "fixture",
+			"RACE_DATABASE_URL": dsn,
+			"WX_RANK_TOKEN":     "synthetic",
+			"WX_RANK_ACCOUNTS":  "gh_fixture",
+		}[key]
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := articles.Open(t.Context(), cfg.Articles.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	conn, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(t.Context())
+	_, err = conn.Exec(t.Context(), `INSERT INTO race_mcp_articles
+		(id, account, title, author, publisher, body, url, published_at, body_fetched_at, push_biz, push_mid, article_index)
+		VALUES ('wechat:fixture', 'gh_fixture', 'Synthetic fixture title', 'Fixture Author', 'Fixture Publisher',
+		'Fixture body', 'https://mp.weixin.qq.com/s/SyntheticFixture', now() - interval '1 hour', now(), 'FixtureBiz', '42', 2)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The production run path starts the HTTP listener, migrates and launches
+	// the collector. Keep its schedule empty here to avoid any live requests.
+	cfg.Articles.Minutes = nil
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Listen = listener.Addr().String()
+	listener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = run(ctx, cfg)
+	}()
+	defer func() {
+		cancel()
+		<-done
+		if runErr != nil {
+			t.Errorf("service stopped: %v", runErr)
+		}
+	}()
+	base := "http://" + cfg.Listen
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		ready, err := http.Get(base + "/readyz")
+		if err == nil {
+			ready.Body.Close()
+			if ready.StatusCode == http.StatusNoContent {
+				break
+			}
+		}
+		select {
+		case <-done:
+			t.Fatal("service exited before becoming ready")
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("service did not become ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	bad, err := http.Get(base + "/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("article MCP did not enforce existing API-key auth: %d", bad.StatusCode)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: base + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	tools, err := session.ListTools(t.Context(), nil)
+	if err != nil || len(tools.Tools) != 3 {
+		t.Fatalf("expected three tools: %+v %v", tools, err)
+	}
+	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_recent_articles", Arguments: map[string]any{}})
+	if err != nil || result.IsError {
+		t.Fatalf("unexpected tool result: %+v %v", result, err)
+	}
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		Articles []articles.Article `json:"articles"`
+		Warnings []string           `json:"warnings"`
+	}
+	if err := json.Unmarshal(data, &output); err != nil {
+		t.Fatal(err)
+	}
+	if len(output.Articles) != 1 || len(output.Warnings) < 2 {
+		t.Fatalf("unexpected output: %s", data)
+	}
+	a := output.Articles[0]
+	if a.Author != "Fixture Author" || a.Publisher != "Fixture Publisher" || a.Title != "Synthetic fixture title" ||
+		a.Body != "Fixture body" || a.BodyStatus != "available" || a.PublishedAt.IsZero() || a.ArticleIndex != 2 ||
+		a.URL != "https://mp.weixin.qq.com/s/SyntheticFixture" {
+		t.Fatalf("unexpected article: %+v", a)
 	}
 }
