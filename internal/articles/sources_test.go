@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -103,8 +104,8 @@ func TestFetchPublicArticle(t *testing.T) {
 		return fixtureResponse(200, "text/html; charset=utf-8", body), nil
 	})
 	got, err := source.fetchBody(t.Context(), "http://mp.weixin.qq.com/s/ShortFixture#rd")
-	want := articlePage{"Synthetic spring race", "Fixture Writer", "Fixture Running Club", "第一段。 Start here & continue.\nSecond paragraph.\nNext line."}
-	if err != nil || got != want || calls != 2 {
+	want := articlePage{title: "Synthetic spring race", author: "Fixture Writer", publisher: "Fixture Running Club", body: "第一段。 Start here & continue.\nSecond paragraph.\nNext line."}
+	if err != nil || !reflect.DeepEqual(got, want) || calls != 2 {
 		t.Fatalf("body %+v; calls %d; error %v", got, calls, err)
 	}
 }
@@ -202,9 +203,9 @@ func TestMetadataFallbackKeepsAuthorSeparate(t *testing.T) {
 		<meta name="author" content="Fixture writer"></head>
 		<body><a id="js_name">Fixture publisher</a>
 		<div id="meta_content"><span id="publish_time" class="rich_media_meta rich_media_meta_text">00:00</span></div>
-		<div id="js_content"><p>Fixture body</p><span id="js_author_name">Body text</span></div></body>`))
-	want := articlePage{"Fixture title", "Fixture writer", "Fixture publisher", "Fixture body\nBody text"}
-	if err != nil || doc != want {
+		<div id="js_content"><p>Fixture body</p><span id="js_author_name">Body text</span></div></body>`), nil)
+	want := articlePage{title: "Fixture title", author: "Fixture writer", publisher: "Fixture publisher", body: "Fixture body\nBody text"}
+	if err != nil || !reflect.DeepEqual(doc, want) {
 		t.Fatalf("unexpected article metadata: %+v %v", doc, err)
 	}
 }
@@ -241,7 +242,7 @@ func TestParseArticlePreservesTextFromSVGForeignObject(t *testing.T) {
 		  </section></foreignObject></g>
 		</svg>
 		<section>Second paragraph</section>
-	</div>`))
+	</div>`), nil)
 	if err != nil || doc.body != "First paragraph\nVisible heading\nSecond paragraph" {
 		t.Fatalf("unexpected article body %q: %v", doc.body, err)
 	}

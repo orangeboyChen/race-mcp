@@ -126,7 +126,7 @@ func (item listItem) article(account string) (Article, error) {
 	if !articleSN.MatchString(sn) {
 		sn = oneQueryValue(q, "sn")
 	}
-	article := Article{Account: account, Title: title, URL: item.URL, PublishedAt: published.UTC()}
+	article := Article{Account: account, Title: title, URL: u.String(), PublishedAt: published.UTC()}
 	if articleSN.MatchString(sn) {
 		article.sourceSN = strings.ToLower(sn)
 		article.fallbackID = "wechat:" + article.sourceSN
@@ -172,6 +172,9 @@ func weChatURL(raw string) (*url.URL, error) {
 		(u.Scheme != "https" && u.Scheme != "http") || !articlePath.MatchString(u.EscapedPath()) {
 		return nil, errors.New("expected a public WeChat article URL")
 	}
+	// Some list entries carry HTML-escaped query separators. Normalize both
+	// newly discovered links and previously persisted links before fetching.
+	u.RawQuery = strings.ReplaceAll(u.RawQuery, "&amp;", "&")
 	return u, nil
 }
 
@@ -208,17 +211,19 @@ func (s sources) fetchBody(ctx context.Context, raw string) (articlePage, error)
 			return articlePage{}, errors.New("unexpected article content type")
 		}
 	}
-	return parseArticle(bytes.NewReader(body))
+	return parseArticle(bytes.NewReader(body), u)
 }
 
 func readResponse(client *http.Client, req *http.Request, maxBytes int64) ([]byte, string, error) {
 	res, err := client.Do(req)
 	if err != nil {
 		// Transport errors can contain sensitive request data.
-		if errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
 			return nil, "", errors.New("upstream request timed out")
+		default:
+			return nil, "", errors.New("upstream transport failed")
 		}
-		return nil, "", errors.New("upstream transport failed")
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -236,9 +241,10 @@ func readResponse(client *http.Client, req *http.Request, maxBytes int64) ([]byt
 
 type articlePage struct {
 	title, author, publisher, body string
+	images                         []ArticleImage
 }
 
-func parseArticle(r io.Reader) (articlePage, error) {
+func parseArticle(r io.Reader, base *url.URL) (articlePage, error) {
 	root, err := html.Parse(r)
 	if err != nil {
 		return articlePage{}, errors.New("invalid article HTML")
@@ -253,7 +259,18 @@ func parseArticle(r io.Reader) (articlePage, error) {
 			}
 			switch attr(n, "id") {
 			case "js_content":
-				doc.body = plainText(n)
+				seen := make(map[string]bool)
+				doc.body = renderText(n, func(image *html.Node) {
+					if len(doc.images) >= maxArticleImages {
+						return
+					}
+					ref, identity := imageReference(image, n, base)
+					if identity != "" && !seen[identity] {
+						seen[identity] = true
+						ref.Index = len(doc.images) + 1
+						doc.images = append(doc.images, ref)
+					}
+				})
 				return
 			case "activity-name":
 				doc.title = plainText(n)
@@ -282,7 +299,10 @@ func parseArticle(r io.Reader) (articlePage, error) {
 		}
 	}
 	walk(root, false)
-	if doc.body == "" {
+	if endMarkerOnly(doc.body) {
+		doc.body = ""
+	}
+	if doc.body == "" && len(doc.images) == 0 {
 		return articlePage{}, errors.New("article body missing, blocked or unsupported")
 	}
 	if len(doc.body) > 128<<10 {
@@ -322,13 +342,32 @@ func attr(n *html.Node, key string) string {
 	return ""
 }
 
-func plainText(n *html.Node) string {
+func endMarkerOnly(text string) bool {
+	text = strings.ToLower(strings.Trim(text, " \n\r\t-.—–_·•*~。!！"))
+	switch text {
+	case "the end", "end", "完", "全文完", "本文完":
+		return true
+	default:
+		return false
+	}
+}
+
+func plainText(n *html.Node) string { return renderText(n, nil) }
+
+func renderText(n *html.Node, onImage func(*html.Node)) string {
 	var out strings.Builder
 	var walk func(*html.Node)
 	walk = func(node *html.Node) {
 		if node.Type == html.TextNode {
 			// Whitespace in HTML source folds within a paragraph.
 			out.WriteString(textWhitespace.Replace(node.Data))
+			return
+		}
+		if node.Type == html.ElementNode && ((node.Namespace == "" && node.Data == "img") ||
+			(node.Namespace == "svg" && node.Data == "image")) {
+			if onImage != nil {
+				onImage(node)
+			}
 			return
 		}
 		if node.Namespace == "svg" {
