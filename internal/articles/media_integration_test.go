@@ -44,8 +44,10 @@ func TestArticleMediaBackfillAndNewImageEvent(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	events := NewEvents(EventConfig{Enabled: true}, cfg, store, "fixture-key", logger)
-	_, err = conn.Exec(t.Context(), `INSERT INTO race_mcp_article_subscriptions (id,binding,callback_url,secret,active_since,expires_at)
-		VALUES ('sub_fixture',$1,'https://events.example.invalid/callback','fixture',now()-interval '3 hours',now()+interval '1 hour')`, events.binding)
+	err = store.db.WithContext(t.Context()).Create(&subscriptionRecord{
+		ID: "sub_fixture", Binding: events.binding, CallbackURL: "https://events.example.invalid/callback",
+		Secret: []byte("fixture"), ActiveSince: time.Now().Add(-3 * time.Hour), ExpiresAt: time.Now().Add(time.Hour),
+	}).Error
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,11 +99,16 @@ func TestArticleMediaBackfillAndNewImageEvent(t *testing.T) {
 			t.Fatalf("image-only article not recovered: %+v", article)
 		}
 	}
-	var count int
-	var latest, status string
-	err = conn.QueryRow(t.Context(), `SELECT count(*), max(article_id), max(payload->>'body_status') FROM race_mcp_article_deliveries`).Scan(&count, &latest, &status)
-	if err != nil || count != 1 || latest != "wechat:fresh" || status != "image_only" {
-		t.Fatalf("historical replay or missing new image event: %d %q %q %v", count, latest, status, err)
+	var deliveries []deliveryRecord
+	err = store.db.WithContext(t.Context()).Find(&deliveries).Error
+	if err != nil || len(deliveries) != 1 || deliveries[0].ArticleID != "wechat:fresh" {
+		t.Fatalf("historical replay or missing new image event: %+v %v", deliveries, err)
+	}
+	var payload struct {
+		BodyStatus string `json:"body_status"`
+	}
+	if err := json.Unmarshal(deliveries[0].Payload, &payload); err != nil || payload.BodyStatus != "image_only" {
+		t.Fatalf("new image event has incorrect body status: %+v %v", payload, err)
 	}
 }
 

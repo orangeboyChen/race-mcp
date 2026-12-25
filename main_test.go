@@ -11,11 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/orangeboyChen/race-mcp/internal/articles"
 	"github.com/orangeboyChen/race-mcp/internal/races"
 	"github.com/orangeboyChen/race-mcp/internal/testdb"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func TestConfig(t *testing.T) {
@@ -206,15 +207,22 @@ func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	conn, err := pgx.Connect(t.Context(), dsn)
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(t.Context())
-	_, err = conn.Exec(t.Context(), `INSERT INTO race_mcp_articles
-		(id, account, title, author, publisher, publisher_id, body, url, published_at, body_fetched_at, push_biz, push_mid, article_index)
-		VALUES ('wechat:fixture', 'gh_fixture', 'Synthetic fixture title', 'Fixture Author', 'Fixture Publisher', 'gh_fixture',
-		'Fixture body', 'https://mp.weixin.qq.com/s/SyntheticFixture', now() - interval '1 hour', now(), 'FixtureBiz', '42', 2)`)
+	connection, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	err = db.WithContext(t.Context()).Table("race_mcp_articles").Create(map[string]any{
+		"id": "wechat:fixture", "account": "gh_fixture", "title": "Synthetic fixture title",
+		"author": "Fixture Author", "publisher": "Fixture Publisher", "publisher_id": "gh_fixture",
+		"body": "Fixture body", "url": "https://mp.weixin.qq.com/s/SyntheticFixture",
+		"published_at": time.Now().Add(-time.Hour), "body_fetched_at": time.Now(),
+		"push_biz": "FixtureBiz", "push_mid": "42", "article_index": 2,
+	}).Error
 	if err != nil {
 		t.Fatal(err)
 	}

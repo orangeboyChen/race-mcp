@@ -9,8 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type recentInput struct {
@@ -81,29 +82,31 @@ func (s *Store) recent(ctx context.Context, cfg Config, input recentInput, now t
 			"Body status indicates available text, images only, pending retrieval, or unavailable content. Image links can expire or be removed.",
 		},
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id, account, title, author, publisher, publisher_id, body, url, published_at,
-			body_fetched_at, body_failures, COALESCE(article_index, 0), images FROM race_mcp_articles
-		WHERE account=ANY($1) AND published_at>$2
-			AND ($3::timestamptz IS NULL OR (published_at, id)<($3, $4))
-			AND ($6='' OR id=$6)
-		ORDER BY published_at DESC, id DESC LIMIT $5`,
-		accounts, now.Add(-cfg.Retention), before, id, limit+1, input.ID)
-	if err != nil {
+	query := s.db.WithContext(ctx).Where(clause.IN{Column: "account", Values: stringValues(accounts)}).
+		Where(clause.Gt{Column: "published_at", Value: now.Add(-cfg.Retention)})
+	if before != nil {
+		query = query.Where("(published_at, id) < (?, ?)", before, id)
+	}
+	if input.ID != "" {
+		query = query.Where(&articleRecord{ID: input.ID})
+	}
+	var rows []articleRecord
+	if err := query.Order("published_at DESC").Order("id DESC").Limit(limit + 1).Find(&rows).Error; err != nil {
 		return recentResult{}, errors.New("could not read stored articles")
 	}
-	defer rows.Close()
-	for rows.Next() {
+	for _, row := range rows {
 		if len(result.Articles) == limit {
 			last := result.Articles[limit-1]
 			result.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(last.PublishedAt.Format(time.RFC3339Nano) + " " + last.ID))
 			break
 		}
-		var article Article
-		var failures int
-		err := rows.Scan(&article.ID, &article.Account, &article.Title, &article.Author, &article.Publisher, &article.PublisherID,
-			&article.Body, &article.URL, &article.PublishedAt, &article.BodyFetchedAt, &failures, &article.ArticleIndex, &article.Images)
-		if err != nil {
-			return recentResult{}, errors.New("could not read stored article")
+		article := Article{
+			ID: row.ID, Account: row.Account, Title: row.Title, Author: row.Author, Publisher: row.Publisher,
+			PublisherID: row.PublisherID, Body: row.Body, URL: row.URL, PublishedAt: row.PublishedAt.UTC(),
+			BodyFetchedAt: row.BodyFetchedAt, Images: row.Images,
+		}
+		if row.ArticleIndex != nil {
+			article.ArticleIndex = *row.ArticleIndex
 		}
 		if endMarkerOnly(article.Body) {
 			article.Body = ""
@@ -113,7 +116,7 @@ func (s *Store) recent(ctx context.Context, cfg Config, input recentInput, now t
 			article.BodyStatus = "available"
 		case len(article.Images) > 0:
 			article.BodyStatus = "image_only"
-		case failures > 0:
+		case row.BodyFailures > 0:
 			article.BodyStatus = "unavailable"
 		default:
 			article.BodyStatus = "pending"
@@ -121,23 +124,17 @@ func (s *Store) recent(ctx context.Context, cfg Config, input recentInput, now t
 		if u, err := weChatURL(article.URL); err == nil {
 			article.URL = u.String()
 		}
-		article.PublishedAt = article.PublishedAt.UTC()
 		result.Articles = append(result.Articles, article)
 	}
-	rows.Close()
-	if rows.Err() != nil {
-		return recentResult{}, errors.New("could not read stored articles")
-	}
-	var run collectionRun
-	err = s.pool.QueryRow(ctx, `SELECT slot, finished_at, incomplete_accounts FROM race_mcp_article_runs
-		ORDER BY slot DESC LIMIT 1`).Scan(&run.Slot, &run.FinishedAt, &run.IncompleteAccounts)
+	var run runRecord
+	err = s.db.WithContext(ctx).Order("slot DESC").Take(&run).Error
 	switch {
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, gorm.ErrRecordNotFound):
 		result.Warnings = append(result.Warnings, "No article discovery has started yet.")
 	case err != nil:
 		return recentResult{}, errors.New("could not read article collection status")
 	default:
-		result.LatestRun = &run
+		result.LatestRun = &collectionRun{Slot: run.Slot, FinishedAt: run.FinishedAt, IncompleteAccounts: []string(run.IncompleteAccounts)}
 		if run.FinishedAt == nil {
 			result.Warnings = append(result.Warnings, "The latest collection is running or was interrupted.")
 		} else if len(run.IncompleteAccounts) > 0 {

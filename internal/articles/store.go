@@ -3,41 +3,26 @@ package articles
 import (
 	"context"
 	"crypto/rand"
-	_ "embed"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/lib/pq"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
-//go:embed schema.sql
-var schema string
-
-//go:embed push_identity.sql
-var pushIdentitySchema string
-
-//go:embed initial_discovery.sql
-var initialDiscoverySchema string
-
-//go:embed events.sql
-var eventsSchema string
-
-//go:embed publisher_identity.sql
-var publisherIdentitySchema string
-
-//go:embed article_media.sql
-var articleMediaSchema string
-
-const (
-	migrationLock  int64 = 91605034232601
-	collectionLock int64 = 91605034232602
-)
+const collectionLock int64 = 91605034232602
 
 type Store struct {
-	pool *pgxpool.Pool
+	db          *gorm.DB
+	connections *sql.DB
 }
 
 type Article struct {
@@ -65,148 +50,196 @@ type collectionRun struct {
 }
 
 func Open(ctx context.Context, databaseURL string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, databaseURL)
+	db, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{
+		DisableAutomaticPing: true, SkipDefaultTransaction: true, Logger: logger.Default.LogMode(logger.Silent),
+	})
 	if err != nil {
 		return nil, errors.New("invalid article database configuration")
 	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
+	connections, err := db.DB()
+	if err != nil {
+		return nil, errors.New("invalid article database connection pool")
+	}
+	maxConnections := max(4, runtime.GOMAXPROCS(0))
+	connections.SetMaxOpenConns(maxConnections)
+	connections.SetMaxIdleConns(maxConnections)
+	connections.SetConnMaxIdleTime(30 * time.Minute)
+	connections.SetConnMaxLifetime(time.Hour)
+	if err := connections.PingContext(ctx); err != nil {
+		connections.Close()
 		return nil, fmt.Errorf("could not reach article database (%s)", databaseFailure(err))
 	}
-	if err := migrate(ctx, pool); err != nil {
-		pool.Close()
+	if err := migrate(ctx, db); err != nil {
+		connections.Close()
 		return nil, fmt.Errorf("could not migrate article database (%s)", databaseFailure(err))
 	}
-	return &Store{pool: pool}, nil
+	return &Store{db: db, connections: connections}, nil
 }
 
-func (s *Store) Close() { s.pool.Close() }
+func (s *Store) Close() { _ = s.connections.Close() }
 
-func migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLock); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS race_mcp_article_migrations
-			(version integer PRIMARY KEY)`); err != nil {
-			return err
-		}
-		for i, ddl := range []string{schema, pushIdentitySchema, initialDiscoverySchema, eventsSchema, publisherIdentitySchema, articleMediaSchema} {
-			version := i + 1
-			var applied bool
-			err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM race_mcp_article_migrations WHERE version=$1)", version).Scan(&applied)
-			if err != nil {
-				return err
-			}
-			if applied {
-				continue
-			}
-			if _, err := tx.Exec(ctx, ddl, pgx.QueryExecModeSimpleProtocol); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, "INSERT INTO race_mcp_article_migrations (version) VALUES ($1)", version); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+func databaseNow(db *gorm.DB) (time.Time, error) {
+	var now time.Time
+	err := db.Table("pg_catalog.pg_database").Select("CURRENT_TIMESTAMP").Limit(1).Row().Scan(&now)
+	return now, err
+}
+
+func exists(query *gorm.DB) (bool, error) {
+	var marker int
+	found := query.Select("1").Limit(1).Scan(&marker)
+	return found.RowsAffected != 0, found.Error
+}
+
+func hasCollectionHistory(tx *gorm.DB) (bool, error) {
+	found, err := exists(tx.Model(&articleRecord{}))
+	if err != nil || found {
+		return found, err
+	}
+	return exists(tx.Model(&runRecord{}))
 }
 
 func (s *Store) claim(ctx context.Context, slot time.Time, initial bool) (bool, error) {
 	var claimed bool
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", collectionLock); err != nil {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := advisoryLock(tx, collectionLock); err != nil {
 			return err
 		}
 		if initial {
-			// The startup decision survives an empty response, failure and retention cleanup.
-			var eligible bool
-			err := tx.QueryRow(ctx, `WITH first_start AS (
-					INSERT INTO race_mcp_article_initial_discovery (singleton) VALUES (true)
-					ON CONFLICT DO NOTHING RETURNING singleton
-				)
-				SELECT EXISTS (SELECT 1 FROM first_start)
-					AND NOT EXISTS (SELECT 1 FROM race_mcp_articles)
-					AND NOT EXISTS (SELECT 1 FROM race_mcp_article_runs)`).Scan(&eligible)
-			if err != nil || !eligible {
+			marker := markInitialDiscovery(tx)
+			if marker.Error != nil || marker.RowsAffected == 0 {
+				return marker.Error
+			}
+			if found, err := hasCollectionHistory(tx); err != nil || found {
 				return err
 			}
 		}
-		// An interrupted slot is never replayed. Other slots can start once
-		// the previous worker's bounded collection and shutdown window expires.
-		tag, err := tx.Exec(ctx, `INSERT INTO race_mcp_article_runs (slot)
-			SELECT $1::timestamptz WHERE NOT EXISTS (
-				SELECT 1 FROM race_mcp_article_runs WHERE finished_at IS NULL AND slot >= $2
-			) ON CONFLICT DO NOTHING`, slot, slot.Add(-discoveryTimeout-time.Minute))
-		claimed = tag.RowsAffected() == 1
-		if err != nil || !claimed || initial {
+		// A finished slot is never replayed. Later slots can proceed after
+		// the previous worker's bounded discovery and shutdown window.
+		active, err := exists(tx.Model(&runRecord{}).
+			Where(clause.Eq{Column: "finished_at", Value: nil}).
+			Where(clause.Gte{Column: "slot", Value: slot.Add(-discoveryTimeout - time.Minute)}))
+		if err != nil || active {
 			return err
 		}
-		// A scheduled run can supply the initial discovery in the same transaction.
-		_, err = tx.Exec(ctx, `INSERT INTO race_mcp_article_initial_discovery (singleton)
-			VALUES (true) ON CONFLICT DO NOTHING`)
-		return err
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&runRecord{Slot: slot})
+		claimed = result.RowsAffected == 1
+		if result.Error != nil || !claimed || initial {
+			return result.Error
+		}
+		return markInitialDiscovery(tx).Error
 	})
 	return claimed && err == nil, err
 }
 
 func (s *Store) finish(ctx context.Context, slot time.Time, incomplete []string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE race_mcp_article_runs SET finished_at=now(), incomplete_accounts=$2
-		WHERE slot=$1`, slot, incomplete)
-	return err
+	return s.db.WithContext(ctx).Model(&runRecord{Slot: slot}).UpdateColumns(map[string]any{
+		"finished_at": gorm.Expr("CURRENT_TIMESTAMP"), "incomplete_accounts": pq.StringArray(incomplete),
+	}).Error
 }
 
 func (s *Store) cleanup(ctx context.Context, now time.Time, retention time.Duration) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "DELETE FROM race_mcp_articles WHERE published_at <= $1", now.Add(-retention)); err != nil {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where(clause.Lte{Column: "published_at", Value: now.Add(-retention)}).Delete(&articleRecord{}).Error; err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "DELETE FROM race_mcp_article_runs WHERE slot < $1", now.Add(-7*24*time.Hour))
-		return err
+		return tx.Where(clause.Lt{Column: "slot", Value: now.Add(-7 * 24 * time.Hour)}).Delete(&runRecord{}).Error
 	})
 }
 
 func (s *Store) savePage(ctx context.Context, items []Article) (int64, error) {
 	var inserted int64
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		batch := &pgx.Batch{}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Serialize the alias lookup, promotion and insert across collectors.
+		if err := advisoryLock(tx, collectionLock); err != nil {
+			return err
+		}
 		for _, article := range items {
-			// Promote a previously seen short-link or legacy row in place when
-			// the provider later supplies the push identity. Preserve fetched bodies.
-			batch.Queue(`WITH promoted AS (
-					UPDATE race_mcp_articles SET push_biz=$6, push_mid=$7, article_index=$8,
-						source_sn=NULLIF($9, ''), url=$4
-					WHERE id=(SELECT id FROM race_mcp_articles WHERE id IN ($1, $10)
-						AND article_index IS NULL ORDER BY (id=$1) DESC LIMIT 1) AND $8::integer>0
-						AND NOT EXISTS (SELECT 1 FROM race_mcp_articles
-							WHERE push_biz=$6 AND push_mid=$7 AND article_index=$8)
-					RETURNING id
-				)
-				INSERT INTO race_mcp_articles (id, account, title, url, published_at, push_biz, push_mid, article_index, source_sn, publisher_id)
-				SELECT $1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), NULLIF($8, 0), NULLIF($9, ''), $11
-				WHERE NOT EXISTS (SELECT 1 FROM promoted)
-					AND NOT ($8=0 AND $9<>'' AND EXISTS (
-						SELECT 1 FROM race_mcp_articles WHERE source_sn=$9 AND article_index IS NOT NULL
-					))
-				ON CONFLICT DO NOTHING`,
-				article.ID, article.Account, article.Title, article.URL, article.PublishedAt,
-				article.pushBiz, article.pushMID, article.ArticleIndex, article.sourceSN, article.fallbackID, article.PublisherID).
-				Exec(func(tag pgconn.CommandTag) error {
-					inserted += tag.RowsAffected()
-					return nil
-				})
-			if article.PublisherID != "" {
-				// Fill missing publisher IDs on known articles without treating
-				// a metadata update as a new article for pagination.
-				batch.Queue(`UPDATE race_mcp_articles SET publisher_id=$1 WHERE publisher_id=''
-					AND account=$2 AND (id=$3 OR (push_biz=$4 AND push_mid=$5 AND article_index=$6)
-						OR ($6=0 AND $7<>'' AND source_sn=$7))`,
-					article.PublisherID, article.Account, article.ID, article.pushBiz, article.pushMID, article.ArticleIndex, article.sourceSN)
+			stored, err := promoteOrFindArticle(tx, article)
+			if err != nil {
+				return err
+			}
+			if !stored {
+				row := articleRecord{
+					ID: article.ID, Account: article.Account, Title: article.Title,
+					URL: article.URL, PublishedAt: article.PublishedAt, PublisherID: article.PublisherID,
+				}
+				if article.ArticleIndex != 0 {
+					row.PushBiz, row.PushMID, row.ArticleIndex = &article.pushBiz, &article.pushMID, &article.ArticleIndex
+				}
+				if article.sourceSN != "" {
+					row.SourceSN = &article.sourceSN
+				}
+				created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+				if created.Error != nil {
+					return created.Error
+				}
+				inserted += created.RowsAffected
+				if created.RowsAffected == 1 {
+					continue
+				}
+			}
+			if err := fillPublisher(tx, article); err != nil {
+				return err
 			}
 		}
-		return tx.SendBatch(ctx, batch).Close()
+		return nil
 	})
-	return inserted, err
+	if err != nil {
+		return 0, err
+	}
+	return inserted, nil
+}
+
+func pushIdentity(a Article) articleRecord {
+	return articleRecord{PushBiz: &a.pushBiz, PushMID: &a.pushMID, ArticleIndex: &a.ArticleIndex}
+}
+
+func promoteOrFindArticle(tx *gorm.DB, article Article) (bool, error) {
+	if article.ArticleIndex == 0 {
+		if article.sourceSN == "" {
+			return false, nil
+		}
+		return exists(tx.Model(&articleRecord{}).Where(&articleRecord{SourceSN: &article.sourceSN}).
+			Where(clause.Neq{Column: "article_index", Value: nil}))
+	}
+	if found, err := exists(tx.Model(&articleRecord{}).Where(pushIdentity(article))); err != nil || found {
+		return found, err
+	}
+	var aliases []string
+	err := tx.Model(&articleRecord{}).
+		Where(clause.IN{Column: "id", Values: []any{article.ID, article.fallbackID}}).
+		Where(clause.Eq{Column: "article_index", Value: nil}).Pluck("id", &aliases).Error
+	if err != nil || len(aliases) == 0 {
+		return false, err
+	}
+	// Prefer the canonical ID when both variants already exist.
+	id := aliases[0]
+	if len(aliases) > 1 {
+		id = article.ID
+	}
+	var signature *string
+	if article.sourceSN != "" {
+		signature = &article.sourceSN
+	}
+	result := tx.Model(&articleRecord{ID: id}).UpdateColumns(map[string]any{
+		"push_biz": article.pushBiz, "push_mid": article.pushMID, "article_index": article.ArticleIndex,
+		"source_sn": signature, "url": article.URL,
+	})
+	return result.RowsAffected != 0, result.Error
+}
+
+func fillPublisher(tx *gorm.DB, article Article) error {
+	if article.PublisherID == "" {
+		return nil
+	}
+	identity := tx.Session(&gorm.Session{NewDB: true}).Where(&articleRecord{ID: article.ID})
+	if article.ArticleIndex > 0 {
+		identity = identity.Or(pushIdentity(article))
+	} else if article.sourceSN != "" {
+		identity = identity.Or(&articleRecord{SourceSN: &article.sourceSN})
+	}
+	return tx.Model(&articleRecord{}).Where(&articleRecord{Account: article.Account}).
+		Where(clause.Eq{Column: "publisher_id", Value: ""}).Where(identity).UpdateColumn("publisher_id", article.PublisherID).Error
 }
 
 type pendingArticle struct {
@@ -216,58 +249,140 @@ type pendingArticle struct {
 	backfill  bool
 }
 
+func bodyPending(tx *gorm.DB) *gorm.DB {
+	return tx.Session(&gorm.Session{NewDB: true}).Where(clause.Eq{Column: "body_fetched_at", Value: nil}).
+		Or(&articleRecord{NeedsImageBackfill: true})
+}
+
 func (s *Store) claimBody(ctx context.Context, cutoff time.Time, accounts []string) (pendingArticle, error) {
-	var p pendingArticle
-	// Claim an individual public GET across replicas. The lease outlives the
-	// bounded request and allows a different worker to recover after a crash.
-	err := s.pool.QueryRow(ctx, `WITH picked AS (
-			SELECT id FROM race_mcp_articles
-			WHERE account=ANY($1) AND published_at>$2 AND (body_fetched_at IS NULL OR needs_image_backfill)
-				AND body_failures<6 AND next_body_attempt<=now()
-			ORDER BY needs_image_backfill, next_body_attempt, published_at DESC, id LIMIT 1 FOR UPDATE SKIP LOCKED
-		)
-		UPDATE race_mcp_articles AS a SET next_body_attempt=now() + interval '2 minutes'
-		FROM picked WHERE a.id=picked.id RETURNING a.id, a.url, a.published_at, a.body_failures, a.needs_image_backfill`, accounts, cutoff).
-		Scan(&p.id, &p.url, &p.published, &p.failures, &p.backfill)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return pendingArticle{}, nil
+	var pending pendingArticle
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now, err := databaseNow(tx)
+		if err != nil {
+			return err
+		}
+		var row articleRecord
+		err = tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Select("id", "url", "published_at", "body_failures", "needs_image_backfill").
+			Where(clause.IN{Column: "account", Values: stringValues(accounts)}).
+			Where(clause.Gt{Column: "published_at", Value: cutoff}).Where(bodyPending(tx)).
+			Where(clause.Lt{Column: "body_failures", Value: 6}).
+			Where(clause.Lte{Column: "next_body_attempt", Value: now}).
+			Order("needs_image_backfill").Order("next_body_attempt").Order("published_at DESC").Order("id").Take(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&row).UpdateColumn("next_body_attempt", now.Add(2*time.Minute)).Error; err != nil {
+			return err
+		}
+		pending = pendingArticle{row.ID, row.URL, row.PublishedAt, row.BodyFailures, row.NeedsImageBackfill}
+		return nil
+	})
+	return pending, err
+}
+
+func stringValues(items []string) []any {
+	values := make([]any, len(items))
+	for i, item := range items {
+		values[i] = item
 	}
-	return p, err
+	return values
 }
 
 func (s *Store) saveBody(ctx context.Context, id string, doc articlePage, eventBinding string) error {
-	// Only the first body write can enqueue an event. Metadata discovery and
-	// subsequent body attempts cannot emit a second event for the same article.
-	// Discovery accepts a small future time window. Hold those deliveries
-	// until publication instead of dropping them when the body arrives early.
-	_, err := s.pool.Exec(ctx, `WITH prior AS (
-			SELECT id, needs_image_backfill FROM race_mcp_articles
-			WHERE id=$1 AND (body_fetched_at IS NULL OR needs_image_backfill) FOR UPDATE
-		), saved AS (
-			UPDATE race_mcp_articles a SET author=$2, publisher=$3, body=$4, body_fetched_at=now(),
-				title=COALESCE(NULLIF($5, ''), a.title), images=COALESCE($8::jsonb, '[]'),
-				needs_image_backfill=false
-			FROM prior WHERE a.id=prior.id
-			RETURNING a.id, a.account, a.publisher, a.publisher_id, a.title, a.published_at, a.url,
-				a.body, prior.needs_image_backfill
-		)
-		INSERT INTO race_mcp_article_deliveries (subscription_id, article_id, event_id, occurred_at, next_attempt, payload)
-		SELECT sub.id, a.id, $7, GREATEST(now(), a.published_at), GREATEST(now(), a.published_at), jsonb_build_object(
-			'article_id', a.id, 'account', a.account, 'publisher', a.publisher, 'publisher_id', a.publisher_id,
-			'title', a.title, 'published_at', a.published_at, 'source_url', a.url,
-			'body_status', CASE WHEN a.body='' THEN 'image_only' ELSE 'available' END)
-		FROM saved a JOIN race_mcp_article_subscriptions sub ON sub.binding=$6
-			AND sub.active_since<a.published_at AND sub.expires_at>now()
-		WHERE $6<>'' AND NOT a.needs_image_backfill
-		ON CONFLICT DO NOTHING`, id, doc.author, doc.publisher, doc.body, doc.title, eventBinding, "evt_"+rand.Text(), doc.images)
-	return err
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row articleRecord
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(&articleRecord{ID: id}).Where(bodyPending(tx)).Take(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		now, err := databaseNow(tx)
+		if err != nil {
+			return err
+		}
+		if doc.title != "" {
+			row.Title = doc.title
+		}
+		if doc.images == nil {
+			doc.images = []ArticleImage{}
+		}
+		images, err := json.Marshal(doc.images)
+		if err != nil {
+			return err
+		}
+		backfill := row.NeedsImageBackfill
+		if err := tx.Model(&row).UpdateColumns(map[string]any{
+			"author": doc.author, "publisher": doc.publisher, "body": doc.body, "title": row.Title,
+			"images": images, "body_fetched_at": now, "needs_image_backfill": false,
+		}).Error; err != nil {
+			return err
+		}
+		if eventBinding == "" || backfill {
+			return nil
+		}
+		return enqueueArticleEvent(tx, eventBinding, row, doc, now)
+	})
+}
+
+func enqueueArticleEvent(tx *gorm.DB, binding string, article articleRecord, doc articlePage, now time.Time) error {
+	var subscribers []string
+	err := tx.Model(&subscriptionRecord{}).Where(&subscriptionRecord{Binding: binding}).
+		Where(clause.Lt{Column: "active_since", Value: article.PublishedAt}).
+		Where(clause.Gt{Column: "expires_at", Value: now}).Pluck("id", &subscribers).Error
+	if err != nil || len(subscribers) == 0 {
+		return err
+	}
+	status := "available"
+	if doc.body == "" {
+		status = "image_only"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"article_id": article.ID, "account": article.Account, "publisher": doc.publisher, "publisher_id": article.PublisherID,
+		"title": article.Title, "published_at": article.PublishedAt.UTC(), "source_url": article.URL, "body_status": status,
+	})
+	if err != nil {
+		return err
+	}
+	// A body may be extracted shortly ahead of its publication time.
+	due := now
+	if article.PublishedAt.After(due) {
+		due = article.PublishedAt
+	}
+	eventID := "evt_" + rand.Text()
+	deliveries := make([]deliveryRecord, 0, len(subscribers))
+	for _, id := range subscribers {
+		deliveries = append(deliveries, deliveryRecord{
+			SubscriptionID: id, ArticleID: article.ID, EventID: eventID, OccurredAt: due, NextAttempt: due, Payload: payload,
+		})
+	}
+	return tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&deliveries, 100).Error
 }
 
 func (s *Store) deferBody(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE race_mcp_articles SET
-		next_body_attempt=now() + (2 ^ LEAST(body_failures, 5)) * interval '1 hour',
-		body_failures=body_failures+1 WHERE id=$1 AND (body_fetched_at IS NULL OR needs_image_backfill)`, id)
-	return err
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row articleRecord
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "body_failures").
+			Where(&articleRecord{ID: id}).Where(bodyPending(tx)).Take(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		now, err := databaseNow(tx)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&row).UpdateColumns(map[string]any{
+			"body_failures": row.BodyFailures + 1, "next_body_attempt": now.Add(time.Hour << min(row.BodyFailures, 5)),
+		}).Error
+	})
 }
 
 // Log SQLSTATE instead of driver error text, which can expose database details.
