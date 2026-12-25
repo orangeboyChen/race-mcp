@@ -5,8 +5,7 @@ name="race-mcp-smoke-$RANDOM-$$"
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker run --detach --name "$name" -p 127.0.0.1::8080 \
-  -e MCP_BEARER_TOKEN=synthetic-smoke-key -e SOURCE_ENABLED=false \
-  -e DATABASE_URL='postgres://unused:unused@127.0.0.1:1/unused?connect_timeout=1' "$image" >/dev/null
+  -e MCP_BEARER_TOKEN=synthetic-smoke-key -e SOURCE_ENABLED=false "$image" >/dev/null
 port=$(docker port "$name" 8080/tcp | awk -F: '{print $NF}')
 python3 - "$port" <<'PY'
 import json, sys, time, urllib.request, urllib.error
