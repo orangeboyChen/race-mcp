@@ -231,18 +231,20 @@ func (s *Store) claimBody(ctx context.Context, cutoff time.Time, accounts []stri
 func (s *Store) saveBody(ctx context.Context, id string, doc articlePage, eventBinding string) error {
 	// Only the first body write can enqueue an event. Metadata discovery and
 	// subsequent body attempts cannot emit a second event for the same article.
+	// Discovery accepts a small future time window. Hold those deliveries
+	// until publication instead of dropping them when the body arrives early.
 	_, err := s.pool.Exec(ctx, `WITH saved AS (
 			UPDATE race_mcp_articles SET author=$2, publisher=$3, body=$4, body_fetched_at=now(),
 			title=COALESCE(NULLIF($5, ''), title) WHERE id=$1 AND body_fetched_at IS NULL
 			RETURNING id, account, publisher, publisher_id, title, published_at, url
 		)
-		INSERT INTO race_mcp_article_deliveries (subscription_id, article_id, event_id, payload)
-		SELECT sub.id, a.id, $7, jsonb_build_object(
+		INSERT INTO race_mcp_article_deliveries (subscription_id, article_id, event_id, occurred_at, next_attempt, payload)
+		SELECT sub.id, a.id, $7, GREATEST(now(), a.published_at), GREATEST(now(), a.published_at), jsonb_build_object(
 			'article_id', a.id, 'account', a.account, 'publisher', a.publisher, 'publisher_id', a.publisher_id,
 			'title', a.title, 'published_at', a.published_at, 'source_url', a.url)
 		FROM saved a JOIN race_mcp_article_subscriptions sub ON sub.binding=$6
 			AND sub.active_since<a.published_at AND sub.expires_at>now()
-		WHERE $6<>'' AND a.published_at<=now()
+		WHERE $6<>''
 		ON CONFLICT DO NOTHING`, id, doc.author, doc.publisher, doc.body, doc.title, eventBinding, "evt_"+rand.Text())
 	return err
 }

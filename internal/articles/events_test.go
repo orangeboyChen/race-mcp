@@ -1,11 +1,13 @@
 package articles
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,9 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/orangeboyChen/race-mcp/internal/testdb"
+	"golang.org/x/time/rate"
 )
 
 func TestArticleEventNegotiationAndDelivery(t *testing.T) {
@@ -429,5 +433,95 @@ func TestArticleEventsRejectInvalidConfiguration(t *testing.T) {
 		if err == nil {
 			t.Errorf("accepted invalid %s", tc.key)
 		}
+	}
+}
+
+func TestArticleEventWaitsForPublication(t *testing.T) {
+	store := openFixture(t, testdb.URL(t))
+	cfg := Config{Accounts: []string{"gh_fixture"}, Retention: 24 * time.Hour, MaxPages: 1}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	e := NewEvents(EventConfig{Enabled: true}, cfg, store, "fixture-key", logger)
+	now := time.Now().UTC().Truncate(time.Second)
+	publishedAt := now.Add(10 * time.Minute)
+	articleID := hashedArticleID("/s/Future")
+	_, err := store.pool.Exec(t.Context(), `INSERT INTO race_mcp_article_subscriptions
+		(id,binding,callback_url,secret,active_since,expires_at)
+		VALUES ('sub_fixture',$1,'https://events.example.invalid/callback','fixture',$2,$3)`,
+		e.binding, now.Add(-time.Minute), now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector := NewCollector(cfg, store, logger, e)
+	collector.sources.list.Transport = fixtureTransport(func(*http.Request) (*http.Response, error) {
+		payload := fmt.Sprintf(`{"code":0,"data":{"wxid":"gh_fixture","list":[
+			{"title":"Future fixture","pub_time":%q,"art_url":"https://mp.weixin.qq.com/s/Future"}]}}`,
+			publishedAt.In(shanghai).Format(time.DateTime))
+		return fixtureResponse(200, "application/json", payload), nil
+	})
+	collector.sources.body.Transport = fixtureTransport(func(*http.Request) (*http.Response, error) {
+		return fixtureResponse(200, "text/html", "<div id=js_content>Early synthetic body</div>"), nil
+	})
+	if err := collector.discoverAccount(t.Context(), rate.NewLimiter(rate.Inf, 1), cfg.Accounts[0]); err != nil {
+		t.Fatal(err)
+	}
+	collector.fetchMissing(t.Context())
+
+	var occurred, next time.Time
+	err = store.pool.QueryRow(t.Context(), `SELECT occurred_at,next_attempt FROM race_mcp_article_deliveries WHERE article_id=$1`, articleID).Scan(&occurred, &next)
+	if err != nil || !occurred.Equal(publishedAt) || !next.Equal(publishedAt) {
+		t.Fatalf("expected a queued event at publication %s, got occurred=%s next=%s err=%v", publishedAt, occurred, next, err)
+	}
+	var callbacks int
+	e.client.Transport = fixtureTransport(func(*http.Request) (*http.Response, error) {
+		callbacks++
+		return fixtureResponse(204, "application/json", ""), nil
+	})
+	if worked, err := e.deliver(t.Context()); worked || err != nil || callbacks != 0 {
+		t.Fatalf("event escaped ahead of publication: %t %v, callbacks=%d", worked, err, callbacks)
+	}
+	// Move the publication and delivery times back in this fixture to exercise
+	// the worker when publication is due, without sleeping.
+	err = pgx.BeginFunc(t.Context(), store.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(t.Context(), `UPDATE race_mcp_articles SET published_at=$1 WHERE id=$2`, now, articleID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(t.Context(), `UPDATE race_mcp_article_deliveries SET occurred_at=$1, next_attempt=$1 WHERE article_id=$2`, now, articleID)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if worked, err := e.deliver(t.Context()); !worked || err != nil || callbacks != 1 {
+		t.Fatalf("due article event was not delivered: %t %v, callbacks=%d", worked, err, callbacks)
+	}
+	if worked, err := e.deliver(t.Context()); worked || err != nil || callbacks != 1 {
+		t.Fatalf("successful article event was replayed: %t %v, callbacks=%d", worked, err, callbacks)
+	}
+}
+
+func TestCallbackTransportFailuresAreClassified(t *testing.T) {
+	for _, tc := range []struct {
+		name, outcome string
+		err           error
+	}{
+		{"disallowed resolved address", "address_rejected", fmt.Errorf("synthetic detail: %w", errCallbackAddress)},
+		{"DNS resolution failed", "dns_error", fmt.Errorf("synthetic detail: %w", errCallbackDNS)},
+		{"callback deadline", "timeout", context.DeadlineExceeded},
+		{"network failure", "transport_error", errors.New("synthetic secret in transport error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			e := &Events{client: &http.Client{Transport: fixtureTransport(func(*http.Request) (*http.Response, error) {
+				return nil, tc.err
+			})}, logger: slog.New(slog.NewTextHandler(&logs, nil))}
+			sub := subscription{id: "fixture", endpoint: "https://events.example.invalid/callback?private=synthetic", secret: []byte("synthetic")}
+			if e.verifyCallback(t.Context(), sub) {
+				t.Fatal("verification succeeded with a transport error")
+			}
+			if !strings.Contains(logs.String(), "outcome="+tc.outcome) ||
+				strings.Contains(logs.String(), "events.example.invalid") || strings.Contains(logs.String(), "synthetic") {
+				t.Fatalf("unexpected diagnostic: %s", logs.String())
+			}
+		})
 	}
 }
