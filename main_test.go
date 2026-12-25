@@ -192,7 +192,7 @@ func TestSidecarModeRequiresNoBusinessDatabase(t *testing.T) {
 		{"/mcp", secret, http.StatusOK},
 	} {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest("POST", tc.path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		r := httptest.NewRequest("POST", tc.path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`))
 		if tc.path == "/readyz" {
 			r = httptest.NewRequest("GET", tc.path, nil)
 		}
