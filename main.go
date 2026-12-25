@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ type config struct {
 	SourceEnabled       bool
 	TTL                 time.Duration
 	Articles            articles.Config
+	Events              articles.EventConfig
 }
 
 func fromEnv(env func(string) string) (config, error) {
@@ -55,10 +57,17 @@ func fromEnv(env func(string) string) (config, error) {
 	}
 	var err error
 	c.Articles, err = articles.FromEnv(env)
+	if err != nil {
+		return c, err
+	}
+	c.Events, err = articles.EventsFromEnv(env)
+	if err == nil && c.Events.Enabled && !c.Articles.Enabled() {
+		err = errors.New("MCP article events require the article feed")
+	}
 	return c, err
 }
 
-func handler(c config, articleStore *articles.Store) (http.Handler, *races.Service) {
+func handler(c config, articleStore *articles.Store, events *articles.Events) (http.Handler, *races.Service) {
 	s := &races.Service{TTL: c.TTL}
 	if c.SourceEnabled {
 		s.Provider = &races.Calendar{}
@@ -75,7 +84,10 @@ func handler(c config, articleStore *articles.Store) (http.Handler, *races.Servi
 	if articleStore != nil {
 		articles.AddTool(mcpServer, articleStore, c.Articles)
 	}
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	var mcpHandler http.Handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	if events != nil {
+		mcpHandler = events.Wrap(mcpHandler)
+	}
 	expected := sha256.Sum256([]byte(c.BearerToken))
 	verify := func(_ context.Context, token string, r *http.Request) (*auth.TokenInfo, error) {
 		actual := sha256.Sum256([]byte(token))
@@ -103,7 +115,8 @@ func run(ctx context.Context, c config) error {
 		articleStore = store
 		defer store.Close()
 	}
-	h, _ := handler(c, articleStore)
+	events := articles.NewEvents(c.Events, c.Articles, articleStore, c.BearerToken, slog.Default())
+	h, _ := handler(c, articleStore, events)
 	listener, err := net.Listen("tcp", c.Listen)
 	if err != nil {
 		return errors.New("could not listen on configured address")
@@ -112,15 +125,15 @@ func run(ctx context.Context, c config) error {
 	server := &http.Server{Addr: c.Listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	if articleStore != nil {
 		workerCtx, cancel := context.WithCancel(ctx)
-		done := make(chan struct{})
-		collector := articles.NewCollector(c.Articles, articleStore, slog.Default())
-		go func() {
-			defer close(done)
-			collector.Run(workerCtx)
-		}()
+		var workers sync.WaitGroup
+		collector := articles.NewCollector(c.Articles, articleStore, slog.Default(), events)
+		workers.Go(func() { collector.Run(workerCtx) })
+		if events != nil {
+			workers.Go(func() { events.Run(workerCtx) })
+		}
 		defer func() {
 			cancel()
-			<-done
+			workers.Wait()
 		}()
 	}
 	slog.Info("race-mcp listening", "address", c.Listen, "source_enabled", c.SourceEnabled, "articles_enabled", articleStore != nil)

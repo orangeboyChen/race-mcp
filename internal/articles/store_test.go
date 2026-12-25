@@ -100,7 +100,7 @@ func TestPostgreSQLCollectionAndRecentArticles(t *testing.T) {
 		return fixtureResponse(200, "text/html", html), nil
 	})
 	collector := func(s *Store) *Collector {
-		c := NewCollector(config, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		c := NewCollector(config, s, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 		c.sources.list.Transport = listTransport
 		c.sources.body.Transport = bodyTransport
 		return c
@@ -188,18 +188,18 @@ func TestPostgreSQLInterruptedSlot(t *testing.T) {
 	dsn := testdb.URL(t)
 	store := openFixture(t, dsn)
 	now := time.Now().Truncate(time.Minute)
-	got, err := store.claim(t.Context(), now)
+	got, err := store.claim(t.Context(), now, false)
 	if err != nil || !got {
 		t.Fatalf("initial claim: %t %v", got, err)
 	}
 	replica := openFixture(t, dsn)
 	for _, slot := range []time.Time{now, now.Add(time.Minute)} {
-		got, err := replica.claim(t.Context(), slot)
+		got, err := replica.claim(t.Context(), slot, false)
 		if err != nil || got {
 			t.Fatalf("overlapping claim: %t %v", got, err)
 		}
 	}
-	got, err = replica.claim(t.Context(), now.Add(12*time.Minute))
+	got, err = replica.claim(t.Context(), now.Add(12*time.Minute), false)
 	if err != nil || !got {
 		t.Fatalf("new slot did not recover: %t %v", got, err)
 	}
@@ -214,7 +214,7 @@ func TestCollectorRunCleansUpAndFetchesBodiesWithoutDiscovery(t *testing.T) {
 	if _, err := store.savePage(t.Context(), []Article{old, current}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewCollector(Config{Accounts: []string{old.Account}, Retention: 24 * time.Hour}, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := NewCollector(Config{Accounts: []string{old.Account}, Retention: 24 * time.Hour}, store, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	html := fixtureHTML(t)
 	c.sources.body.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/s/CurrentFixture" {
@@ -353,7 +353,7 @@ func TestPostgreSQLPushIdentityMigration(t *testing.T) {
 
 func TestPostgreSQLCursorIsScopedToOneDiscovery(t *testing.T) {
 	store := openFixture(t, testdb.URL(t))
-	c := NewCollector(Config{Retention: 24 * time.Hour, MaxPages: 5}, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := NewCollector(Config{Retention: 24 * time.Hour, MaxPages: 5}, store, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	var calls []string
 	c.sources.list.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
 		var input struct{ Cursor string }

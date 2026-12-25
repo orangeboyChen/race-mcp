@@ -27,6 +27,7 @@ func TestConfig(t *testing.T) {
 		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "SOURCE_ENABLED": "wat"}, false},
 		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "CACHE_TTL": "1m"}, false},
 		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "SOURCE_ENABLED": "true", "DATABASE_URL": "unused"}, true},
+		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "MCP_EVENTS_ENABLED": "true"}, false},
 	} {
 		_, err := fromEnv(func(k string) string { return test.env[k] })
 		if (err == nil) != test.valid {
@@ -114,7 +115,7 @@ func (bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 func TestMCPOverHTTP(t *testing.T) {
-	h, s := handler(config{BearerToken: "fixture"}, nil)
+	h, s := handler(config{BearerToken: "fixture"}, nil, nil)
 	s.Provider = fixtureProvider{}
 	for _, path := range []string{"/healthz", "/readyz", "/mcp"} {
 		w := httptest.NewRecorder()
@@ -172,7 +173,7 @@ func TestMCPOverHTTP(t *testing.T) {
 }
 
 func TestMCPRequiresBearerKey(t *testing.T) {
-	h, _ := handler(config{BearerToken: "fixture"}, nil)
+	h, _ := handler(config{BearerToken: "fixture"}, nil, nil)
 	for _, keys := range [][]string{nil, {"Bearer wrong"}, {"Bearer fixture", "Bearer fixture"}} {
 		r := httptest.NewRequest("POST", "/mcp", nil)
 		for _, key := range keys {
@@ -190,10 +191,11 @@ func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
 	dsn := testdb.URL(t)
 	cfg, err := fromEnv(func(key string) string {
 		return map[string]string{
-			"MCP_BEARER_TOKEN":  "fixture",
-			"RACE_DATABASE_URL": dsn,
-			"WX_RANK_TOKEN":     "synthetic",
-			"WX_RANK_ACCOUNTS":  "gh_fixture",
+			"MCP_BEARER_TOKEN":   "fixture",
+			"RACE_DATABASE_URL":  dsn,
+			"WX_RANK_TOKEN":      "synthetic",
+			"WX_RANK_ACCOUNTS":   "gh_fixture",
+			"MCP_EVENTS_ENABLED": "true",
 		}[key]
 	})
 	if err != nil {
@@ -210,8 +212,8 @@ func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
 	}
 	defer conn.Close(t.Context())
 	_, err = conn.Exec(t.Context(), `INSERT INTO race_mcp_articles
-		(id, account, title, author, publisher, body, url, published_at, body_fetched_at, push_biz, push_mid, article_index)
-		VALUES ('wechat:fixture', 'gh_fixture', 'Synthetic fixture title', 'Fixture Author', 'Fixture Publisher',
+		(id, account, title, author, publisher, publisher_id, body, url, published_at, body_fetched_at, push_biz, push_mid, article_index)
+		VALUES ('wechat:fixture', 'gh_fixture', 'Synthetic fixture title', 'Fixture Author', 'Fixture Publisher', 'gh_fixture',
 		'Fixture body', 'https://mp.weixin.qq.com/s/SyntheticFixture', now() - interval '1 hour', now(), 'FixtureBiz', '42', 2)`)
 	if err != nil {
 		t.Fatal(err)
@@ -269,9 +271,29 @@ func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
 	if bad.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("article MCP did not enforce existing API-key auth: %d", bad.StatusCode)
 	}
+	req, err := http.NewRequestWithContext(t.Context(), "POST", base+"/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"events/list","params":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	clientHTTP := &http.Client{Transport: bearerTransport{}}
+	eventResponse, err := clientHTTP.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var eventDefinitions struct {
+		Result struct{ Events []struct{ Name string } }
+	}
+	err = json.NewDecoder(eventResponse.Body).Decode(&eventDefinitions)
+	eventResponse.Body.Close()
+	if err != nil || eventResponse.StatusCode != http.StatusOK || len(eventDefinitions.Result.Events) != 1 ||
+		eventDefinitions.Result.Events[0].Name != "article.created" {
+		t.Fatalf("article events missing from the production handler: %+v %v", eventDefinitions, err)
+	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
 	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
-		Endpoint: base + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{}},
+		Endpoint: base + "/mcp", HTTPClient: clientHTTP,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -300,7 +322,7 @@ func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
 		t.Fatalf("unexpected output: %s", data)
 	}
 	a := output.Articles[0]
-	if a.Author != "Fixture Author" || a.Publisher != "Fixture Publisher" || a.Title != "Synthetic fixture title" ||
+	if a.Author != "Fixture Author" || a.Publisher != "Fixture Publisher" || a.PublisherID != "gh_fixture" || a.Title != "Synthetic fixture title" ||
 		a.Body != "Fixture body" || a.BodyStatus != "available" || a.PublishedAt.IsZero() || a.ArticleIndex != 2 ||
 		a.URL != "https://mp.weixin.qq.com/s/SyntheticFixture" {
 		t.Fatalf("unexpected article: %+v", a)
