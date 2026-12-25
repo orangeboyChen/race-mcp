@@ -15,6 +15,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/orangeboyChen/race-mcp/internal/mcpoauth"
+	"github.com/orangeboyChen/race-mcp/internal/mcpsidecar"
 	"github.com/orangeboyChen/race-mcp/internal/races"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -24,6 +25,7 @@ import (
 type config struct {
 	Listen, Origin, Database string
 	Auth                     mcpoauth.Config
+	Sidecar                  mcpsidecar.Config
 	SourceEnabled            bool
 	TTL                      time.Duration
 }
@@ -50,7 +52,19 @@ func fromEnv(env func(string) string) (config, error) {
 	if c.TTL < 5*time.Minute {
 		return c, errors.New("CACHE_TTL must be at least 5m")
 	}
-	if err := c.Auth.Validate(c.Origin); err != nil {
+	var err error
+	c.Sidecar, err = mcpsidecar.FromEnv(env)
+	if err != nil {
+		return c, err
+	}
+	if c.Sidecar.Enabled() {
+		if err := c.Sidecar.CheckKey(c.Auth.BearerToken); err != nil {
+			return c, err
+		}
+		if c.Auth.Enabled() {
+			return c, errors.New("remove native OAUTH_* settings in sidecar mode")
+		}
+	} else if err := c.Auth.Validate(c.Origin); err != nil {
 		return c, err
 	}
 	if c.Auth.Enabled() && c.Database == "" {
@@ -82,7 +96,12 @@ func handler(c config, db *gorm.DB) (http.Handler, *races.Service) {
 		w.WriteHeader(204)
 	})
 	mcpServer := races.NewMCP(s)
-	c.Auth.Mount(mux, c.Origin, db, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	if c.Sidecar.Enabled() {
+		mux.Handle("/mcp", c.Sidecar.Protect(c.Auth.BearerToken, mcpHandler))
+	} else {
+		c.Auth.Mount(mux, c.Origin, db, mcpHandler)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		mux.ServeHTTP(w, r)

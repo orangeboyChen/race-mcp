@@ -111,3 +111,33 @@ TEST_DATABASE_URL='postgres://postgres:test@localhost:5432/race_test?sslmode=dis
 ```
 
 Without `TEST_DATABASE_URL`, database integration tests are explicitly skipped. No test contacts the live source. OAuth implementation is adapted from the same owner's Health Activity Relay; this repository changes consent text, table names and anonymous-access defaults for race queries.
+
+
+## MCP authentication sidecar
+
+Route the public MCP endpoint and its OAuth discovery, authorization, token
+and client registration endpoints to [mcp-auth-sidecar](https://github.com/orangeboyChen/mcp-auth-sidecar).
+Direct the sidecar upstream to this application's private `/mcp` endpoint.
+Keep any non-MCP routes on their existing handlers.
+
+Set `MCP_SIDECAR_UPSTREAM_TOKEN` to a fresh secret of 32 or more bearer
+characters and set the same value as `UPSTREAM_AUTH_TOKEN` on the sidecar.
+Choose a different secret for each service, separate from its API key.
+Set `MCP_SIDECAR_PRINCIPAL` to the exact escaped owner principal returned
+by the sidecar, for example `local:owner` for an explicitly configured local
+login. For OIDC the value is Go `url.PathEscape("oidc:" + issuer + "\n" + subject)`,
+using the configured OIDC issuer and its verified subject. The configured
+principal is the only OAuth identity that can use this service.
+
+Remove the native MCP `OAUTH_*` settings from the business container.
+Keep `MCP_BEARER_TOKEN` for existing direct API-key clients. If clients reach
+the service through the sidecar, use `Mcp-Api-Key` for that same key instead
+of an OAuth bearer token. OAuth metadata is served by the sidecar.
+
+Business containers in sidecar or static-key mode do not need a PostgreSQL DSN. Leave any existing native OAuth database intact during the rollback window.
+
+Reauthorize the MCP connection after cutover. The old native table
+`race_mcp_grants` stays in the previous database for rollback. To roll back,
+restore the former OAuth routing and configuration with their prior database
+before reconnecting clients. For the shared database and cleanup sequence,
+see the sidecar deployment guide.

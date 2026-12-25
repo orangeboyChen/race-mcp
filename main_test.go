@@ -169,3 +169,47 @@ func TestMCPOverHTTP(t *testing.T) {
 		t.Fatal(response.StatusCode)
 	}
 }
+
+func TestSidecarModeRequiresNoBusinessDatabase(t *testing.T) {
+	const secret = "synthetic-sidecar-trust-secret-000000"
+	env := map[string]string{
+		"MCP_SIDECAR_UPSTREAM_TOKEN": secret,
+		"MCP_SIDECAR_PRINCIPAL":      "local:owner",
+	}
+	lookup := func(k string) string { return env[k] }
+	cfg, err := fromEnv(lookup)
+	if err != nil || !cfg.Sidecar.Enabled() || cfg.Database != "" {
+		t.Fatalf("sidecar configuration: %v", err)
+	}
+	h, _ := handler(cfg, nil)
+	for _, tc := range []struct {
+		path, proxy string
+		want        int
+	}{
+		{"/readyz", "", http.StatusNoContent},
+		{"/.idp/token", "", http.StatusNotFound},
+		{"/mcp", "untrusted", http.StatusUnauthorized},
+		{"/mcp", secret, http.StatusOK},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", tc.path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		if tc.path == "/readyz" {
+			r = httptest.NewRequest("GET", tc.path, nil)
+		}
+		r.Header.Set("Mcp-Auth-Upstream-Token", tc.proxy)
+		r.Header.Set("Mcp-Auth-Principal", "local:owner")
+		r.Header.Set("Mcp-Auth-Grant-Id", strings.Repeat("g", 43))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		r.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+		r.Header.Set("Mcp-Method", "tools/list")
+		h.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("%s returned %d: %s", tc.path, w.Code, w.Body)
+		}
+	}
+	env["OAUTH_ISSUER"] = "https://provider.example.test"
+	if _, err := fromEnv(lookup); err == nil {
+		t.Fatal("native OAuth and sidecar mode were enabled simultaneously")
+	}
+}
