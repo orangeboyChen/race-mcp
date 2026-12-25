@@ -1,0 +1,59 @@
+name: Native images
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Verify native runner
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: test "$(uname -m)" = "$EXPECTED_MACHINE"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build or publish image
+        id: image
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          ARCH: ${{ matrix.arch }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$PUBLISH" == true ]]; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker buildx build --platform "linux/$ARCH" --provenance=false \
+              --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
+              --metadata-file metadata.json .
+            digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' metadata.json)
+            printf '%s\n' "$digest" > "digest-$ARCH"
+            docker pull "$image@$digest"
+            printf 'ref=%s@%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+          else
+            docker buildx build --platform "linux/$ARCH" --load -t race-mcp:smoke .
+            printf 'ref=race-mcp:smoke\n' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Exercise authentication and MCP in image
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: ./scripts/smoke-image.sh "$IMAGE"
+      - uses: actions/upload-artifact@v7.0.2
+        if: inputs.publish
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}
+          retention-days: 1
