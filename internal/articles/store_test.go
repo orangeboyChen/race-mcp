@@ -3,16 +3,21 @@ package articles
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/orangeboyChen/race-mcp/internal/testdb"
+	"golang.org/x/time/rate"
 )
 
 func openFixture(t *testing.T, dsn string) *Store {
@@ -284,5 +289,97 @@ func TestPostgreSQLBodyLeaseAndRetryLimit(t *testing.T) {
 	makeDue()
 	if got := claim(store); got != "" {
 		t.Fatalf("body exceeded retry cap: %q", got)
+	}
+}
+
+func TestPostgreSQLPushIdentityMigration(t *testing.T) {
+	dsn := testdb.URL(t)
+	pool, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	_, err = pool.Exec(t.Context(), schema+`
+		CREATE TABLE race_mcp_article_migrations (version integer PRIMARY KEY);
+		INSERT INTO race_mcp_article_migrations (version) VALUES (1);
+		INSERT INTO race_mcp_articles (id, account, title, url, published_at, body, body_fetched_at)
+		VALUES ('wechat:0123456789abcdef0123456789abcdef', 'gh_fixture', 'Existing title',
+			'https://mp.weixin.qq.com/s/Existing', now() - interval '1 hour', 'Existing body', now());
+	`, pgx.QueryExecModeSimpleProtocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openFixture(t, dsn)
+	now := time.Now()
+	const sn = "0123456789abcdef0123456789abcdef"
+	item := func(raw, signature string) Article {
+		t.Helper()
+		row, err := (listItem{Title: "Fixture", URL: raw, SN: signature,
+			Published: now.Add(-time.Hour).In(shanghai).Format(time.DateTime)}).article("gh_fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	original := item("http://mp.weixin.qq.com/s?__biz=Fixture%3D%3D&mid=42&idx=1&scene=99#rd", sn)
+	second := item("https://mp.weixin.qq.com/s?idx=2&mid=42&__biz=Fixture%3D%3D", sn)
+	variant := item("https://mp.weixin.qq.com/s?sn=11111111111111111111111111111111&idx=01&scene=0&mid=042&__biz=Fixture%3D%3D", "")
+	sameOrdinalDifferentPush := item("https://mp.weixin.qq.com/s?idx=1&mid=43&__biz=Fixture%3D%3D", "")
+	short := item("https://mp.weixin.qq.com/s/Existing", sn)
+	if original.ID != variant.ID || original.ID == second.ID || original.ID == sameOrdinalDifferentPush.ID {
+		t.Fatal("composite identity failed to distinguish siblings and push boundaries")
+	}
+	inserted, err := store.savePage(t.Context(), []Article{original, second, variant, sameOrdinalDifferentPush, short})
+	if err != nil || inserted != 2 {
+		t.Fatalf("unexpected new rows %d: %v", inserted, err)
+	}
+	result, err := store.recent(t.Context(), Config{Accounts: []string{"gh_fixture"}, Retention: 24 * time.Hour}, recentInput{}, now)
+	if err != nil || len(result.Articles) != 3 {
+		t.Fatalf("unexpected persisted set: %+v %v", result, err)
+	}
+	var originalFound, siblingFound bool
+	for _, article := range result.Articles {
+		if article.ID == short.ID {
+			originalFound = article.ArticleIndex == 1 && article.Body == "Existing body" && article.BodyStatus == "available"
+		}
+		if article.ID == second.ID {
+			siblingFound = article.ArticleIndex == 2
+		}
+	}
+	if !originalFound || !siblingFound {
+		t.Fatalf("migration lost an ordinal or existing body: %+v", result.Articles)
+	}
+}
+
+func TestPostgreSQLCursorIsScopedToOneDiscovery(t *testing.T) {
+	store := openFixture(t, testdb.URL(t))
+	c := NewCollector(Config{Retention: 24 * time.Hour, MaxPages: 5}, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var calls []string
+	c.sources.list.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+		var input struct{ Cursor string }
+		if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		calls = append(calls, input.Cursor)
+		if len(calls) == 2 {
+			return fixtureResponse(200, "application/json", `{"code":1003}`), nil
+		}
+		row := listItem{Title: "Fixture", URL: "https://mp.weixin.qq.com/s/Fixture" + strconv.Itoa(len(calls)),
+			Published: time.Now().In(shanghai).Format(time.DateTime)}
+		payload, _ := json.Marshal(struct {
+			Code int      `json:"code"`
+			Data listPage `json:"data"`
+		}{Data: listPage{Items: []listItem{row}, WXID: "gh_fixture", Cursor: "once"}})
+		return fixtureResponse(200, "application/json", string(payload)), nil
+	})
+	limit := rate.NewLimiter(rate.Inf, 1)
+	if err := c.discoverAccount(t.Context(), limit, "gh_fixture"); fmt.Sprint(err) != "wxrank returned code 1003" {
+		t.Fatalf("cursor validation failure was not surfaced: %v", err)
+	}
+	if err := c.discoverAccount(t.Context(), limit, "gh_fixture"); fmt.Sprint(err) != "wxrank repeated a pagination cursor" {
+		t.Fatalf("duplicate cursor did not terminate discovery: %v", err)
+	}
+	if !slices.Equal(calls, []string{"", "once", "", "once"}) {
+		t.Fatalf("discovery reused or retried a cursor: %v", calls)
 	}
 }

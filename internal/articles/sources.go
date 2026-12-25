@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -27,6 +28,7 @@ const browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/5
 var (
 	articlePath    = regexp.MustCompile("^/s(/[a-zA-Z0-9_-]{1,128})?$")
 	articleSN      = regexp.MustCompile("^[0-9a-fA-F]{32}$")
+	pushBizFormat  = regexp.MustCompile("^[a-zA-Z0-9_+/-]{1,128}={0,2}$")
 	textWhitespace = strings.NewReplacer("\n", " ", "\r", " ", "\x00", "")
 )
 
@@ -119,28 +121,49 @@ func (item listItem) article(account string) (Article, error) {
 	if title == "" || len(title) > 1024 || strings.ContainsRune(title, 0) {
 		return Article{}, errors.New("invalid article title")
 	}
-	// Prefer the article signature. Fall back to the article path or long-link identity
-	// with tracking parameters removed if a source entry omits the signature.
+	q := u.Query()
 	sn := item.SN
 	if !articleSN.MatchString(sn) {
-		sn = u.Query().Get("sn")
+		sn = oneQueryValue(q, "sn")
 	}
-	id := strings.ToLower(sn)
-	if !articleSN.MatchString(id) {
-		q := u.Query()
-		identity := u.Path
-		if u.Path == "/s" {
-			for _, key := range []string{"__biz", "mid", "idx"} {
-				if q.Get(key) == "" {
-					return Article{}, errors.New("article URL has no stable identity")
-				}
-			}
-			identity += "?" + url.Values{"__biz": {q.Get("__biz")}, "mid": {q.Get("mid")}, "idx": {q.Get("idx")}}.Encode()
+	article := Article{Account: account, Title: title, URL: item.URL, PublishedAt: published.UTC()}
+	if articleSN.MatchString(sn) {
+		article.sourceSN = strings.ToLower(sn)
+		article.fallbackID = "wechat:" + article.sourceSN
+	}
+	if u.Path != "/s" {
+		if article.fallbackID == "" {
+			article.fallbackID = hashedArticleID(u.Path)
 		}
-		sum := sha256.Sum256([]byte(identity))
-		id = hex.EncodeToString(sum[:])
+		article.ID = article.fallbackID
+		return article, nil
 	}
-	return Article{ID: "wechat:" + id, Account: account, Title: title, URL: item.URL, PublishedAt: published.UTC()}, nil
+	biz := oneQueryValue(q, "__biz")
+	mid, midErr := strconv.ParseUint(oneQueryValue(q, "mid"), 10, 64)
+	idx, idxErr := strconv.ParseUint(oneQueryValue(q, "idx"), 10, 8)
+	if pushBizFormat.MatchString(biz) && midErr == nil && mid > 0 && idxErr == nil && idx >= 1 && idx <= 8 {
+		article.pushBiz, article.pushMID, article.ArticleIndex = biz, strconv.FormatUint(mid, 10), int(idx)
+		identity := url.Values{"__biz": {biz}, "mid": {article.pushMID}, "idx": {strconv.FormatUint(idx, 10)}}.Encode()
+		article.ID = hashedArticleID("/s?" + identity)
+		return article, nil
+	}
+	if article.fallbackID != "" {
+		article.ID = article.fallbackID
+		return article, nil
+	}
+	return Article{}, errors.New("article URL has no stable identity")
+}
+
+func oneQueryValue(values url.Values, key string) string {
+	if len(values[key]) == 1 {
+		return values.Get(key)
+	}
+	return ""
+}
+
+func hashedArticleID(identity string) string {
+	sum := sha256.Sum256([]byte(identity))
+	return "wechat:" + hex.EncodeToString(sum[:])
 }
 
 func weChatURL(raw string) (*url.URL, error) {
@@ -308,7 +331,23 @@ func plainText(n *html.Node) string {
 			out.WriteString(textWhitespace.Replace(node.Data))
 			return
 		}
-		if ignoredElement(node.Data) {
+		if node.Namespace == "svg" {
+			switch node.Data {
+			case "svg", "g", "a", "switch":
+				for child := node.FirstChild; child != nil; child = child.NextSibling {
+					if child.Type == html.ElementNode && child.Namespace == "svg" {
+						walk(child)
+					}
+				}
+				return
+			case "foreignObject":
+				// WeChat designs can place visible HTML headings inside SVG.
+				out.WriteByte('\n')
+				defer out.WriteByte('\n')
+			default:
+				return
+			}
+		} else if ignoredElement(node.Data) {
 			return
 		}
 		if node.Data == "br" {

@@ -14,6 +14,9 @@ import (
 //go:embed schema.sql
 var schema string
 
+//go:embed push_identity.sql
+var pushIdentitySchema string
+
 const (
 	migrationLock  int64 = 91605034232601
 	collectionLock int64 = 91605034232602
@@ -34,6 +37,9 @@ type Article struct {
 	PublishedAt   time.Time  `json:"published_at"`
 	BodyFetchedAt *time.Time `json:"body_fetched_at"`
 	BodyStatus    string     `json:"body_status"`
+	ArticleIndex  int        `json:"article_index,omitempty"`
+
+	pushBiz, pushMID, sourceSN, fallbackID string
 }
 
 type collectionRun struct {
@@ -69,16 +75,24 @@ func migrate(ctx context.Context, pool *pgxpool.Pool) error {
 			(version integer PRIMARY KEY)`); err != nil {
 			return err
 		}
-		var applied bool
-		err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM race_mcp_article_migrations WHERE version=1)").Scan(&applied)
-		if err != nil || applied {
-			return err
+		for i, ddl := range []string{schema, pushIdentitySchema} {
+			version := i + 1
+			var applied bool
+			err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM race_mcp_article_migrations WHERE version=$1)", version).Scan(&applied)
+			if err != nil {
+				return err
+			}
+			if applied {
+				continue
+			}
+			if _, err := tx.Exec(ctx, ddl, pgx.QueryExecModeSimpleProtocol); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, "INSERT INTO race_mcp_article_migrations (version) VALUES ($1)", version); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.Exec(ctx, schema, pgx.QueryExecModeSimpleProtocol); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, "INSERT INTO race_mcp_article_migrations (version) VALUES (1)")
-		return err
+		return nil
 	})
 }
 
@@ -121,9 +135,26 @@ func (s *Store) savePage(ctx context.Context, items []Article) (int64, error) {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		batch := &pgx.Batch{}
 		for _, article := range items {
-			batch.Queue(`INSERT INTO race_mcp_articles (id, account, title, url, published_at)
-				VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-				article.ID, article.Account, article.Title, article.URL, article.PublishedAt).
+			// Promote a previously seen short-link or legacy row in place when
+			// the provider later supplies the push identity. Preserve fetched bodies.
+			batch.Queue(`WITH promoted AS (
+					UPDATE race_mcp_articles SET push_biz=$6, push_mid=$7, article_index=$8,
+						source_sn=NULLIF($9, ''), url=$4
+					WHERE id=(SELECT id FROM race_mcp_articles WHERE id IN ($1, $10)
+						AND article_index IS NULL ORDER BY (id=$1) DESC LIMIT 1) AND $8::integer>0
+						AND NOT EXISTS (SELECT 1 FROM race_mcp_articles
+							WHERE push_biz=$6 AND push_mid=$7 AND article_index=$8)
+					RETURNING id
+				)
+				INSERT INTO race_mcp_articles (id, account, title, url, published_at, push_biz, push_mid, article_index, source_sn)
+				SELECT $1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), NULLIF($8, 0), NULLIF($9, '')
+				WHERE NOT EXISTS (SELECT 1 FROM promoted)
+					AND NOT ($8=0 AND $9<>'' AND EXISTS (
+						SELECT 1 FROM race_mcp_articles WHERE source_sn=$9 AND article_index IS NOT NULL
+					))
+				ON CONFLICT DO NOTHING`,
+				article.ID, article.Account, article.Title, article.URL, article.PublishedAt,
+				article.pushBiz, article.pushMID, article.ArticleIndex, article.sourceSN, article.fallbackID).
 				Exec(func(tag pgconn.CommandTag) error {
 					inserted += tag.RowsAffected()
 					return nil

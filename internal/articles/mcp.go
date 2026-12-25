@@ -70,7 +70,7 @@ func (s *Store) recent(ctx context.Context, cfg Config, input recentInput, now t
 	}
 	rows, err := s.pool.Query(ctx, `SELECT id, account, title, author, publisher, body, url, published_at,
 			body_fetched_at, CASE WHEN body_fetched_at IS NOT NULL THEN 'available'
-			WHEN body_failures > 0 THEN 'unavailable' ELSE 'pending' END FROM race_mcp_articles
+			WHEN body_failures > 0 THEN 'unavailable' ELSE 'pending' END, COALESCE(article_index, 0) FROM race_mcp_articles
 		WHERE account=ANY($1) AND published_at>$2
 			AND ($3::timestamptz IS NULL OR (published_at, id)<($3, $4))
 		ORDER BY published_at DESC, id DESC LIMIT $5`,
@@ -87,7 +87,7 @@ func (s *Store) recent(ctx context.Context, cfg Config, input recentInput, now t
 		}
 		var article Article
 		err := rows.Scan(&article.ID, &article.Account, &article.Title, &article.Author, &article.Publisher,
-			&article.Body, &article.URL, &article.PublishedAt, &article.BodyFetchedAt, &article.BodyStatus)
+			&article.Body, &article.URL, &article.PublishedAt, &article.BodyFetchedAt, &article.BodyStatus, &article.ArticleIndex)
 		if err != nil {
 			return recentResult{}, errors.New("could not read stored article")
 		}

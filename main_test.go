@@ -210,9 +210,9 @@ func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
 	}
 	defer conn.Close(t.Context())
 	_, err = conn.Exec(t.Context(), `INSERT INTO race_mcp_articles
-		(id, account, title, author, publisher, body, url, published_at, body_fetched_at)
+		(id, account, title, author, publisher, body, url, published_at, body_fetched_at, push_biz, push_mid, article_index)
 		VALUES ('wechat:fixture', 'gh_fixture', 'Synthetic fixture title', 'Fixture Author', 'Fixture Publisher',
-		'Fixture body', 'https://mp.weixin.qq.com/s/SyntheticFixture', now() - interval '1 hour', now())`)
+		'Fixture body', 'https://mp.weixin.qq.com/s/SyntheticFixture', now() - interval '1 hour', now(), 'FixtureBiz', '42', 2)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
 	}
 	a := output.Articles[0]
 	if a.Author != "Fixture Author" || a.Publisher != "Fixture Publisher" || a.Title != "Synthetic fixture title" ||
-		a.Body != "Fixture body" || a.BodyStatus != "available" || a.PublishedAt.IsZero() ||
+		a.Body != "Fixture body" || a.BodyStatus != "available" || a.PublishedAt.IsZero() || a.ArticleIndex != 2 ||
 		a.URL != "https://mp.weixin.qq.com/s/SyntheticFixture" {
 		t.Fatalf("unexpected article: %+v", a)
 	}

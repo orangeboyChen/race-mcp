@@ -229,3 +229,20 @@ func TestReadResponseTimeoutAndPartialBody(t *testing.T) {
 		t.Fatalf("unexpected read failure %v", err)
 	}
 }
+
+func TestParseArticlePreservesTextFromSVGForeignObject(t *testing.T) {
+	doc, err := parseArticle(strings.NewReader(`<div id="js_content">
+		<p>First paragraph</p>
+		<svg viewBox="0 0 100 20">
+		  <title>Graphic title</title>
+		  <defs><foreignObject><p>Definition text</p></foreignObject></defs>
+		  <g><foreignObject><section><p>Visible <strong>heading</strong></p>
+		    <script>ignore()</script><style>style data</style>
+		  </section></foreignObject></g>
+		</svg>
+		<section>Second paragraph</section>
+	</div>`))
+	if err != nil || doc.body != "First paragraph\nVisible heading\nSecond paragraph" {
+		t.Fatalf("unexpected article body %q: %v", doc.body, err)
+	}
+}
