@@ -60,13 +60,13 @@ type eventParams struct {
 
 var articleEventDefinition = json.RawMessage(`{"events":[{
 	"name":"article.created",
-	"description":"A new WeChat article published after subscription has a readable body. Pass article_id as id to list_recent_articles.",
+	"description":"A new WeChat article published after subscription has readable text or article images. Pass article_id as id to list_recent_articles.",
 	"delivery":["webhook"],
 	"inputSchema":{"type":"object","additionalProperties":false},
 	"payloadSchema":{"type":"object","properties":{
 		"article_id":{"type":"string"},"account":{"type":"string"},"publisher":{"type":"string"},"publisher_id":{"type":"string"},
 		"title":{"type":"string"},"published_at":{"type":"string","format":"date-time"},
-		"source_url":{"type":"string"}
+		"source_url":{"type":"string"},"body_status":{"enum":["available","image_only"]}
 	},"required":["article_id","account","publisher","publisher_id","title","published_at","source_url"],"additionalProperties":false}
 }]}`)
 

@@ -90,7 +90,7 @@ func TestArticleEventNegotiationAndDelivery(t *testing.T) {
 				message.Data["article_id"] != "wechat:current" || message.Data["account"] != "fixture_handle" ||
 				message.Data["publisher_id"] != "gh_fixture" || message.Data["publisher"] != "Fixture Publisher" ||
 				message.Data["title"] != "Readable fixture" || message.Data["published_at"] == "" ||
-				message.Data["source_url"] != "https://mp.weixin.qq.com/s/Fixture" || len(message.Data) != 7 {
+				message.Data["source_url"] != "https://mp.weixin.qq.com/s/Fixture" || message.Data["body_status"] != "available" || len(message.Data) != 8 {
 				t.Errorf("invalid article event %+v", message)
 			}
 			eventReached <- id

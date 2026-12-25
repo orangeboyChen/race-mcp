@@ -300,8 +300,8 @@ func TestArticleMCPOverHTTPWithPostgreSQL(t *testing.T) {
 	}
 	defer session.Close()
 	tools, err := session.ListTools(t.Context(), nil)
-	if err != nil || len(tools.Tools) != 3 {
-		t.Fatalf("expected three tools: %+v %v", tools, err)
+	if err != nil || len(tools.Tools) != 4 {
+		t.Fatalf("expected four tools: %+v %v", tools, err)
 	}
 	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_recent_articles", Arguments: map[string]any{}})
 	if err != nil || result.IsError {
