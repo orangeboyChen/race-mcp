@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,7 +105,7 @@ func TestArticleMediaBackfillAndNewImageEvent(t *testing.T) {
 	}
 }
 
-func TestArticleImageOverMCPHTTP(t *testing.T) {
+func TestArticleImageLinksOverMCPHTTP(t *testing.T) {
 	store := openFixture(t, testdb.URL(t))
 	cfg := Config{Accounts: []string{"gh_fixture"}, Retention: 24 * time.Hour}
 	now := time.Now()
@@ -119,31 +118,13 @@ func TestArticleImageOverMCPHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, item := range articles {
-		err := store.saveBody(t.Context(), item.ID, articlePage{images: []ArticleImage{{Index: 1, URL: fixtureImage, Alt: "Fixture map"}}}, "")
+		err := store.saveBody(t.Context(), item.ID, articlePage{images: []ArticleImage{{Index: 1, URL: fixtureImage, Alt: "Fixture map"}, {Index: 2, URL: secondImage}}}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	pngData := testPNG(t)
-	var calls atomic.Int32
-	mediaClient := newMediaClient()
-	mediaClient.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
-		attempt := calls.Add(1)
-		if req.URL.String() != fixtureImage {
-			t.Errorf("fetched a non-stored image %s", req.URL)
-		}
-		if attempt > 1 {
-			return fixtureResponse(403, "text/html", "synthetic CDN secret in response"), nil
-		}
-		return fixtureResponse(200, "image/png", string(pngData)), nil
-	})
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture-server", Version: "1"}, nil)
-	logs := make(chan string, 16)
-	logger := slog.New(slog.NewTextHandler(logWriter(func(p []byte) (int, error) {
-		logs <- string(p)
-		return len(p), nil
-	}), nil))
-	addTools(server, store, cfg, mediaClient, logger)
+	AddTool(server, store, cfg)
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	protected := auth.RequireBearerToken(func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
@@ -172,59 +153,30 @@ func TestArticleImageOverMCPHTTP(t *testing.T) {
 		}
 		return out
 	}
-	listed := call("list_recent_articles", map[string]any{"id": "wechat:image"})
-	jsonBody, err := json.Marshal(listed.StructuredContent)
-	var metadata recentResult
-	if err == nil {
-		err = json.Unmarshal(jsonBody, &metadata)
+	tools, err := session.ListTools(t.Context(), nil)
+	if err != nil || len(tools.Tools) != 1 || tools.Tools[0].Name != "list_recent_articles" {
+		t.Fatalf("unexpected article tool list: %+v %v", tools, err)
 	}
-	if err != nil || listed.IsError || len(metadata.Articles) != 1 || calls.Load() != 0 {
-		t.Fatalf("ordinary query did not return reference-only metadata: %s %v", jsonBody, err)
-	}
-	listedArticle := metadata.Articles[0]
-	if listedArticle.BodyStatus != "image_only" || listedArticle.Body != "" || len(listedArticle.Images) != 1 ||
-		listedArticle.Images[0].Index != 1 || listedArticle.Images[0].URL != fixtureImage || strings.Contains(string(jsonBody), "iVBOR") {
-		t.Fatalf("invalid image references in ordinary query: %s", jsonBody)
-	}
-
-	for _, input := range []map[string]any{
-		{"id": "wechat:expired", "index": 1},
-		{"id": "wechat:other", "index": 1},
-		{"id": "wechat:image", "index": 2},
-		{"id": "wechat:image", "index": 0},
-		{"id": "https://example.invalid/", "index": 1},
-	} {
-		if result := call("get_article_image", input); !result.IsError || calls.Load() != 0 {
-			t.Fatalf("unavailable image input unexpectedly reached CDN: %+v, count %d", input, calls.Load())
+	for _, arguments := range []map[string]any{{}, {"id": "wechat:image"}} {
+		listed := call("list_recent_articles", arguments)
+		jsonBody, err := json.Marshal(listed.StructuredContent)
+		var metadata recentResult
+		if err == nil {
+			err = json.Unmarshal(jsonBody, &metadata)
 		}
-	}
-	result := call("get_article_image", map[string]any{"id": "wechat:image", "index": 1})
-	if result.IsError || len(result.Content) != 1 || result.StructuredContent != nil || calls.Load() != 1 {
-		t.Fatalf("wrong image response: %+v", result)
-	}
-	image, ok := result.Content[0].(*mcp.ImageContent)
-	if !ok || image.MIMEType != "image/png" || !bytes.Equal(image.Data, pngData) {
-		t.Fatalf("image was not delivered in a native MCP content block")
-	}
-	if failure := call("get_article_image", map[string]any{"id": "wechat:image", "index": 1}); !failure.IsError {
-		t.Fatal("CDN error did not surface as an MCP tool error")
-	}
-	logged := false
-	close(logs)
-	for line := range logs {
-		if strings.Contains(line, "MCP article image fetch failed") {
-			logged = strings.Contains(line, "level=ERROR") && strings.Contains(line, "upstream HTTP status 403") &&
-				strings.Contains(line, "article_id=wechat:image")
+		if err != nil || listed.IsError || len(metadata.Articles) != 1 {
+			t.Fatalf("query did not return one retained configured article: %s %v", jsonBody, err)
 		}
-		if strings.Contains(line, fixtureImage) || strings.Contains(line, "CDN secret") {
-			t.Fatalf("image diagnostics leaked source content: %s", line)
+		a := metadata.Articles[0]
+		if a.ID != "wechat:image" || a.BodyStatus != "image_only" || a.Body != "" || len(a.Images) != 2 ||
+			a.Images[0].Index != 1 || a.Images[0].URL != fixtureImage || a.Images[0].Alt != "Fixture map" ||
+			a.Images[1].Index != 2 || a.Images[1].URL != secondImage {
+			t.Fatalf("query did not return ordered original links: %s", jsonBody)
 		}
-	}
-	if !logged {
-		t.Fatal("image HTTP failure was not recorded at error level")
+		for _, content := range listed.Content {
+			if _, ok := content.(*mcp.TextContent); !ok {
+				t.Fatal("list returned embedded media instead of links")
+			}
+		}
 	}
 }
-
-type logWriter func([]byte) (int, error)
-
-func (w logWriter) Write(p []byte) (int, error) { return w(p) }

@@ -1,11 +1,6 @@
 package articles
 
 import (
-	"bytes"
-	"encoding/binary"
-	"hash/crc32"
-	"image"
-	"image/png"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -106,74 +101,31 @@ func TestStoredArticleLinkNormalizesEscapedQuery(t *testing.T) {
 	}
 }
 
-func TestImageFetchBoundsAndRedirectPolicy(t *testing.T) {
-	pngBytes := testPNG(t)
-	dimensions := bytes.Clone(pngBytes)
-	binary.BigEndian.PutUint32(dimensions[16:20], 8000)
-	binary.BigEndian.PutUint32(dimensions[20:24], 8000)
-	binary.BigEndian.PutUint32(dimensions[29:33], crc32.ChecksumIEEE(dimensions[12:29]))
-
-	for _, tc := range []struct {
-		name, raw, location, content, data, wantError string
-		status                                        int
-		wantCalls                                     int
-	}{
-		{name: "image", status: 200, content: "image/png", data: string(pngBytes), wantCalls: 1},
-		{name: "generic content type", status: 200, content: "application/octet-stream", data: string(pngBytes), wantCalls: 1},
-		{name: "same media redirect", location: thirdImage + "?from=appmsg", status: 200, content: "image/png", data: string(pngBytes), wantCalls: 2},
-		{name: "other stored image redirect", location: secondImage, wantError: "status 302", wantCalls: 1},
-		{name: "off-site redirect", location: "https://example.invalid/asset", wantError: "status 302", wantCalls: 1},
-		{name: "cleartext redirect", location: strings.Replace(thirdImage, "https:", "http:", 1), wantError: "status 302", wantCalls: 1},
-		{name: "invalid host", raw: "https://mmbiz.qpic.cn.example.invalid/mmbiz_png/Pretender/640", wantError: "policy"},
-		{name: "IP URL", raw: "https://127.0.0.1/mmbiz_png/Pretender/640", wantError: "policy"},
-		{name: "credentials", raw: "https://user@mmbiz.qpic.cn/mmbiz_png/Pretender/640", wantError: "policy"},
-		{name: "port", raw: "https://mmbiz.qpic.cn:8443/mmbiz_png/Pretender/640", wantError: "policy"},
-		{name: "status error", status: 404, content: "text/html", data: "Gone", wantError: "status 404", wantCalls: 1},
-		{name: "HTML", status: 200, content: "text/html", data: "<p>blocked</p>", wantError: "format or dimensions", wantCalls: 1},
-		{name: "mismatched media", status: 200, content: "text/html", data: string(pngBytes), wantError: "content type", wantCalls: 1},
-		{name: "excess dimensions", status: 200, content: "image/png", data: string(dimensions), wantError: "dimensions", wantCalls: 1},
-		{name: "excess bytes", status: 200, content: "image/png", data: strings.Repeat("x", maxImageBytes+1), wantError: "size limit", wantCalls: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := newMediaClient()
-			calls := 0
-			client.Transport = fixtureTransport(func(r *http.Request) (*http.Response, error) {
-				calls++
-				if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" ||
-					r.Header.Get("Referer") != "" || r.URL.Host != "mmbiz.qpic.cn" {
-					t.Fatalf("unexpected outgoing image request %s %s", r.Method, r.URL)
-				}
-				if tc.location != "" && calls == 1 {
-					res := fixtureResponse(302, "", "")
-					res.Header.Set("Location", tc.location)
-					return res, nil
-				}
-				return fixtureResponse(tc.status, tc.content, tc.data), nil
-			})
-			raw := tc.raw
-			if raw == "" {
-				raw = thirdImage
-			}
-			body, media, err := fetchArticleImage(t.Context(), client, raw)
-			if tc.wantError == "" {
-				if err != nil || media != "image/png" || !bytes.Equal(body, pngBytes) {
-					t.Fatalf("invalid native image result %s: %v", media, err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-				t.Fatalf("want %q, got %v", tc.wantError, err)
-			}
-			if calls != tc.wantCalls {
-				t.Fatalf("made %d requests, want %d", calls, tc.wantCalls)
-			}
-		})
-	}
-}
-
-func testPNG(t *testing.T) []byte {
-	t.Helper()
-	var data bytes.Buffer
-	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+func TestPublicArticleImageLinkPolicy(t *testing.T) {
+	base, err := url.Parse("https://mp.weixin.qq.com/s/Fixture")
+	if err != nil {
 		t.Fatal(err)
 	}
-	return data.Bytes()
+	for _, raw := range []string{
+		"",
+		" https://mmbiz.qpic.cn/mmbiz_png/Fixture/640",
+		"data:image/png;base64,stub",
+		"file:///mmbiz_png/Fixture/640",
+		"https://user@mmbiz.qpic.cn/mmbiz_png/Fixture/640",
+		"https://mmbiz.qpic.cn:8443/mmbiz_png/Fixture/640",
+		"https://mmbiz.qpic.cn.example.invalid/mmbiz_png/Fixture/640",
+		"https://mmbiz.qpic.cn/mmopen/Avatar/64",
+		"https://mmbiz.qpic.cn/mmbiz_png/../640",
+		"https://mmbiz.qpic.cn/mmbiz_png/%2e%2e/640",
+		"https://mmbiz.qpic.cn/mmbiz_png/" + strings.Repeat("A", 2048) + "/640",
+		"/mmbiz_png/OffCDN/640",
+	} {
+		if link, identity := mediaURL(raw, base); link != nil || identity != "" {
+			t.Errorf("unexpected media link for %q", raw)
+		}
+	}
+	link, identity := mediaURL("http://mmbiz.qlogo.cn/mmbiz_png/Fixture/640?wx_fmt=png#fragment", base)
+	if link == nil || link.String() != "https://mmbiz.qlogo.cn/mmbiz_png/Fixture/640?wx_fmt=png" || identity != "Fixture" {
+		t.Fatalf("public link not normalized: %v %q", link, identity)
+	}
 }

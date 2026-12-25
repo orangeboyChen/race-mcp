@@ -1,31 +1,15 @@
 package articles
 
 import (
-	"bytes"
-	"context"
-	"errors"
-	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
-	"mime"
-	"net"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
-	_ "golang.org/x/image/webp"
 	"golang.org/x/net/html"
 )
 
-const (
-	maxArticleImages = 40
-	maxImageBytes    = 4 << 20
-	maxImagePixels   = 24_000_000
-)
+const maxArticleImages = 40
 
 type ArticleImage struct {
 	Index int    `json:"index"`
@@ -119,62 +103,4 @@ func imageReference(node, root *html.Node, base *url.URL) (ArticleImage, string)
 		}
 	}
 	return ArticleImage{}, ""
-}
-
-func mediaRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) != 1 || req.URL.Scheme != "https" {
-		return http.ErrUseLastResponse
-	}
-	u, identity := mediaURL(req.URL.String(), nil)
-	_, original := mediaURL(via[0].URL.String(), nil)
-	if u == nil || original != identity {
-		return http.ErrUseLastResponse
-	}
-	req.Header.Del("Referer")
-	return nil
-}
-
-func newMediaClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 4 * time.Second}
-	return &http.Client{
-		Transport: &http.Transport{
-			// Media has no operator-configured private-network exceptions.
-			DialContext:            callbackDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, nil),
-			TLSHandshakeTimeout:    4 * time.Second,
-			IdleConnTimeout:        30 * time.Second,
-			MaxConnsPerHost:        4,
-			MaxResponseHeaderBytes: 64 << 10,
-		},
-		Timeout: 10 * time.Second, CheckRedirect: mediaRedirect,
-	}
-}
-
-func fetchArticleImage(ctx context.Context, client *http.Client, raw string) ([]byte, string, error) {
-	u, _ := mediaURL(raw, nil)
-	if u == nil {
-		return nil, "", errors.New("stored image URL is outside the public WeChat media policy")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, "", errors.New("could not build image request")
-	}
-	req.Header.Set("User-Agent", browserUA)
-	req.Header.Set("Accept", "image/png,image/jpeg,image/webp,image/gif")
-	data, contentType, err := readResponse(client, req, maxImageBytes)
-	if err != nil {
-		return nil, "", err
-	}
-	dimensions, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || dimensions.Width <= 0 || dimensions.Height <= 0 ||
-		dimensions.Width > maxImagePixels/dimensions.Height {
-		return nil, "", errors.New("image format or dimensions are unsupported")
-	}
-	media := "image/" + format
-	if contentType != "" {
-		declared, _, _ := mime.ParseMediaType(contentType)
-		if declared != media && declared != "application/octet-stream" {
-			return nil, "", errors.New("unexpected image content type")
-		}
-	}
-	return data, media, nil
 }

@@ -221,10 +221,6 @@ func readResponse(client *http.Client, req *http.Request, maxBytes int64) ([]byt
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
 			return nil, "", errors.New("upstream request timed out")
-		case errors.Is(err, errCallbackDNS):
-			return nil, "", errors.New("upstream DNS lookup failed")
-		case errors.Is(err, errCallbackAddress):
-			return nil, "", errors.New("upstream address rejected by public-network policy")
 		default:
 			return nil, "", errors.New("upstream transport failed")
 		}
