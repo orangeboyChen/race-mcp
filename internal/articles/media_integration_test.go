@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -43,7 +42,8 @@ func TestArticleMediaBackfillAndNewImageEvent(t *testing.T) {
 
 	store := openFixture(t, dsn)
 	cfg := Config{Accounts: []string{"gh_fixture"}, Retention: 24 * time.Hour, MaxPages: 1}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	events := NewEvents(EventConfig{Enabled: true}, cfg, store, "fixture-key", logger)
 	_, err = conn.Exec(t.Context(), `INSERT INTO race_mcp_article_subscriptions (id,binding,callback_url,secret,active_since,expires_at)
 		VALUES ('sub_fixture',$1,'https://events.example.invalid/callback','fixture',now()-interval '3 hours',now()+interval '1 hour')`, events.binding)
@@ -69,12 +69,18 @@ func TestArticleMediaBackfillAndNewImageEvent(t *testing.T) {
 	collector.sources.body.Transport = fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		visits = append(visits, r.URL.Path)
 		if r.URL.Path == "/s/Cached" {
-			return fixtureResponse(503, "text/html", ""), nil
+			return fixtureResponse(503, "text/html", "synthetic provider secret in response"), nil
 		}
 		return fixtureResponse(200, "text/html", fixtureHTMLImageOnly), nil
 	})
 	collector.fetchMissing(t.Context())
 	collector.fetchMissing(t.Context())
+	text := logs.String()
+	if !strings.Contains(text, "level=ERROR") || !strings.Contains(text, "public article body unavailable") ||
+		!strings.Contains(text, "upstream HTTP status 503") || !strings.Contains(text, "attempt=1 backfill=true") ||
+		strings.Contains(text, "provider secret") || strings.Contains(text, "mp.weixin.qq.com") {
+		t.Fatalf("missing or unsafe article failure log: %s", text)
+	}
 	if len(visits) != 4 || visits[0] != "/s/Fresh" {
 		t.Fatalf("new article was not prioritized or completed rows were retried: %v", visits)
 	}
@@ -122,14 +128,22 @@ func TestArticleImageOverMCPHTTP(t *testing.T) {
 	var calls atomic.Int32
 	mediaClient := newMediaClient()
 	mediaClient.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
-		calls.Add(1)
+		attempt := calls.Add(1)
 		if req.URL.String() != fixtureImage {
 			t.Errorf("fetched a non-stored image %s", req.URL)
+		}
+		if attempt > 1 {
+			return fixtureResponse(403, "text/html", "synthetic CDN secret in response"), nil
 		}
 		return fixtureResponse(200, "image/png", string(pngData)), nil
 	})
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture-server", Version: "1"}, nil)
-	addTools(server, store, cfg, mediaClient)
+	logs := make(chan string, 16)
+	logger := slog.New(slog.NewTextHandler(logWriter(func(p []byte) (int, error) {
+		logs <- string(p)
+		return len(p), nil
+	}), nil))
+	addTools(server, store, cfg, mediaClient, logger)
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	protected := auth.RequireBearerToken(func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
@@ -192,4 +206,25 @@ func TestArticleImageOverMCPHTTP(t *testing.T) {
 	if !ok || image.MIMEType != "image/png" || !bytes.Equal(image.Data, pngData) {
 		t.Fatalf("image was not delivered in a native MCP content block")
 	}
+	if failure := call("get_article_image", map[string]any{"id": "wechat:image", "index": 1}); !failure.IsError {
+		t.Fatal("CDN error did not surface as an MCP tool error")
+	}
+	logged := false
+	close(logs)
+	for line := range logs {
+		if strings.Contains(line, "MCP article image fetch failed") {
+			logged = strings.Contains(line, "level=ERROR") && strings.Contains(line, "upstream HTTP status 403") &&
+				strings.Contains(line, "article_id=wechat:image")
+		}
+		if strings.Contains(line, fixtureImage) || strings.Contains(line, "CDN secret") {
+			t.Fatalf("image diagnostics leaked source content: %s", line)
+		}
+	}
+	if !logged {
+		t.Fatal("image HTTP failure was not recorded at error level")
+	}
 }
+
+type logWriter func([]byte) (int, error)
+
+func (w logWriter) Write(p []byte) (int, error) { return w(p) }

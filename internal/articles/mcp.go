@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -30,10 +31,10 @@ type recentResult struct {
 }
 
 func AddTool(server *mcp.Server, store *Store, cfg Config) {
-	addTools(server, store, cfg, newMediaClient())
+	addTools(server, store, cfg, newMediaClient(), slog.Default())
 }
 
-func addTools(server *mcp.Server, store *Store, cfg Config, mediaClient *http.Client) {
+func addTools(server *mcp.Server, store *Store, cfg Config, mediaClient *http.Client, logger *slog.Logger) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "list_recent_articles",
 		Description: "Read the latest stored public WeChat articles from configured official accounts, newest first. " +
@@ -44,6 +45,9 @@ func addTools(server *mcp.Server, store *Store, cfg Config, mediaClient *http.Cl
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		result, err := store.recent(ctx, cfg, input, time.Now())
+		if err != nil {
+			logger.ErrorContext(ctx, "MCP article query failed", "error", err)
+		}
 		return nil, result, err
 	})
 	mcp.AddTool(server, &mcp.Tool{
@@ -53,18 +57,25 @@ func addTools(server *mcp.Server, store *Store, cfg Config, mediaClient *http.Cl
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input articleImageInput) (*mcp.CallToolResult, any, error) {
 		if !validArticleID(input.ID) || input.Index < 1 || input.Index > maxArticleImages {
+			logger.WarnContext(ctx, "MCP article image request rejected", "reason", "invalid_arguments")
 			return nil, nil, errors.New("an article ID and a valid 1-based image index are required")
 		}
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 		raw, err := store.articleImageURL(ctx, cfg, input, time.Now())
 		if err != nil {
+			logger.ErrorContext(ctx, "MCP article image lookup failed", "image_index", input.Index, "error", err)
 			return nil, nil, err
 		}
+		start := time.Now()
 		data, media, err := fetchArticleImage(ctx, mediaClient, raw)
 		if err != nil {
+			logger.ErrorContext(ctx, "MCP article image fetch failed", "article_id", input.ID, "image_index", input.Index,
+				"error", err, "duration_ms", time.Since(start).Milliseconds())
 			return nil, nil, err
 		}
+		logger.InfoContext(ctx, "MCP article image fetched", "article_id", input.ID, "image_index", input.Index,
+			"media_type", media, "bytes", len(data), "duration_ms", time.Since(start).Milliseconds())
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: data, MIMEType: media}}}, nil, nil
 	})
 }

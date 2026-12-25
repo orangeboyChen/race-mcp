@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	_ "embed"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -70,11 +71,11 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, errors.New("could not reach article database")
+		return nil, fmt.Errorf("could not reach article database (%s)", databaseFailure(err))
 	}
 	if err := migrate(ctx, pool); err != nil {
 		pool.Close()
-		return nil, errors.New("could not migrate article database")
+		return nil, fmt.Errorf("could not migrate article database (%s)", databaseFailure(err))
 	}
 	return &Store{pool: pool}, nil
 }
@@ -211,6 +212,8 @@ func (s *Store) savePage(ctx context.Context, items []Article) (int64, error) {
 type pendingArticle struct {
 	id, url   string
 	published time.Time
+	failures  int
+	backfill  bool
 }
 
 func (s *Store) claimBody(ctx context.Context, cutoff time.Time, accounts []string) (pendingArticle, error) {
@@ -224,8 +227,8 @@ func (s *Store) claimBody(ctx context.Context, cutoff time.Time, accounts []stri
 			ORDER BY needs_image_backfill, next_body_attempt, published_at DESC, id LIMIT 1 FOR UPDATE SKIP LOCKED
 		)
 		UPDATE race_mcp_articles AS a SET next_body_attempt=now() + interval '2 minutes'
-		FROM picked WHERE a.id=picked.id RETURNING a.id, a.url, a.published_at`, accounts, cutoff).
-		Scan(&p.id, &p.url, &p.published)
+		FROM picked WHERE a.id=picked.id RETURNING a.id, a.url, a.published_at, a.body_failures, a.needs_image_backfill`, accounts, cutoff).
+		Scan(&p.id, &p.url, &p.published, &p.failures, &p.backfill)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pendingArticle{}, nil
 	}
@@ -265,4 +268,19 @@ func (s *Store) deferBody(ctx context.Context, id string) error {
 		next_body_attempt=now() + (2 ^ LEAST(body_failures, 5)) * interval '1 hour',
 		body_failures=body_failures+1 WHERE id=$1 AND (body_fetched_at IS NULL OR needs_image_backfill)`, id)
 	return err
+}
+
+// Log SQLSTATE instead of driver error text, which can expose database details.
+func databaseFailure(err error) string {
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &pgErr):
+		return pgErr.SQLState()
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "database_error"
+	}
 }

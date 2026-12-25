@@ -99,6 +99,8 @@ PostgreSQL stores subscriptions and pending deliveries across replicas. Retries 
 
 The current auth sidecar forwards the application's bearer key, which binds subscriptions and deliveries. Revoking client OAuth access prevents future requests through the sidecar. Existing subscriptions are governed by upstream key rotation, expiry and unsubscribe. Keep the upstream reachable only through the trusted sidecar when using it.
 
+The service logs discovery runs, page counts, body retrieval, image fetches and callback outcomes. Failures that reach an upstream or database are logged at error level, with article IDs, attempt numbers, HTTP status or database error category where available. Logs omit provider credentials, callback URLs and response content.
+
 ## Configuration and deployment
 
 See [.env.example](.env.example) for all settings. Environment files are not automatically loaded by the binary. `CACHE_TTL` defaults to `30m` and must be at least `5m`. Race calendar refreshes happen only on client requests. The binary listens on `:8080` by default.

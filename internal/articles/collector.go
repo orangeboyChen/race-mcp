@@ -33,6 +33,8 @@ func (c *Collector) Run(ctx context.Context) {
 	startupSlot := time.Now().UTC().Truncate(time.Minute)
 	// Decide whether the store is fresh before startup retention can empty it.
 	initial := ctx.Err() == nil && !c.config.scheduled(startupSlot) && c.claimSlot(ctx, startupSlot, true)
+	c.logger.InfoContext(ctx, "article collector started", "accounts", len(c.config.Accounts),
+		"max_list_pages", c.config.MaxPages, "initial_discovery_claimed", initial)
 	wakeBodies := make(chan struct{}, 1)
 	var workers sync.WaitGroup
 	workers.Go(func() { c.cleanupLoop(ctx) })
@@ -70,7 +72,7 @@ func (c *Collector) cleanupLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		cleanupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		if err := c.store.cleanup(cleanupCtx, time.Now(), c.config.Retention); err != nil && ctx.Err() == nil {
-			c.logger.Error("article retention cleanup failed")
+			c.logger.ErrorContext(ctx, "article retention cleanup failed", "reason", databaseFailure(err))
 		}
 		cancel()
 		select {
@@ -97,13 +99,15 @@ func (c *Collector) claimSlot(ctx context.Context, slot time.Time, initial bool)
 	claimed, err := c.store.claim(claimCtx, slot, initial)
 	cancelClaim()
 	if err != nil {
-		c.logger.Error("could not claim article collection slot", "slot", slot)
+		c.logger.ErrorContext(ctx, "could not claim article collection slot", "slot", slot, "reason", databaseFailure(err))
 		return false
 	}
 	return claimed
 }
 
 func (c *Collector) collect(ctx context.Context, slot time.Time) {
+	start := time.Now()
+	c.logger.InfoContext(ctx, "article discovery started", "slot", slot, "accounts", len(c.config.Accounts))
 	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, discoveryTimeout)
 	incomplete := make([]string, 0)
 	// wxrank documents a limit of five requests per second.
@@ -111,15 +115,17 @@ func (c *Collector) collect(ctx context.Context, slot time.Time) {
 	for _, account := range c.config.Accounts {
 		if err := c.discoverAccount(discoveryCtx, limiter, account); err != nil {
 			incomplete = append(incomplete, account)
-			c.logger.Warn("article discovery incomplete", "account", account, "error", err)
+			c.logger.ErrorContext(ctx, "article discovery incomplete", "slot", slot, "account", account, "error", err)
 		}
 	}
 	cancelDiscovery()
 	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFinish()
 	if err := c.store.finish(finishCtx, slot, incomplete); err != nil {
-		c.logger.Error("could not record article collection completion", "slot", slot)
+		c.logger.ErrorContext(ctx, "could not record article collection completion", "slot", slot, "reason", databaseFailure(err))
 	}
+	c.logger.InfoContext(ctx, "article discovery finished", "slot", slot, "incomplete_accounts", len(incomplete),
+		"duration_ms", time.Since(start).Milliseconds())
 }
 
 func (c *Collector) discoverAccount(ctx context.Context, limiter *rate.Limiter, account string) error {
@@ -162,9 +168,12 @@ func (c *Collector) discoverAccount(ctx context.Context, limiter *rate.Limiter, 
 		if len(items) > 0 {
 			inserted, err = c.store.savePage(ctx, items)
 			if err != nil {
+				c.logger.ErrorContext(ctx, "article metadata database write failed", "account", account, "page", pageNum+1, "reason", databaseFailure(err))
 				return errors.New("could not save article metadata")
 			}
 		}
+		c.logger.InfoContext(ctx, "article discovery page processed", "account", account, "page", pageNum+1,
+			"listed", len(page.Items), "new_articles", inserted, "within_retention", len(items))
 		// Each run starts with the newest page. An entirely known page is
 		// the usual stopping point. An expired item marks the retention boundary.
 		if page.Cursor == "" || len(page.Items) == 0 || hasExpired || (len(items) > 0 && inserted == 0) {
@@ -204,7 +213,7 @@ func (c *Collector) fetchMissing(ctx context.Context) {
 		}
 		p, err := c.store.claimBody(ctx, time.Now().Add(-c.config.Retention), c.config.Accounts)
 		if err != nil {
-			c.logger.Error("could not claim pending article body")
+			c.logger.ErrorContext(ctx, "could not claim pending article body", "reason", databaseFailure(err))
 			return
 		}
 		if p.id == "" {
@@ -213,19 +222,24 @@ func (c *Collector) fetchMissing(ctx context.Context) {
 		if !p.published.After(time.Now().Add(-c.config.Retention)) {
 			continue
 		}
+		start := time.Now()
 		doc, err := c.sources.fetchBody(ctx, p.url)
 		if ctx.Err() != nil {
 			return // A later worker can retry after the database lease expires.
 		}
 		if err != nil {
-			c.logger.Warn("public article body unavailable", "article_id", p.id, "error", err)
+			c.logger.ErrorContext(ctx, "public article body unavailable", "article_id", p.id, "attempt", p.failures+1,
+				"backfill", p.backfill, "error", err, "duration_ms", time.Since(start).Milliseconds())
 			if err := c.store.deferBody(ctx, p.id); err != nil {
-				c.logger.Error("could not record article body retry", "article_id", p.id)
+				c.logger.ErrorContext(ctx, "could not record article body retry", "article_id", p.id, "reason", databaseFailure(err))
 			}
 			continue
 		}
 		if err := c.store.saveBody(ctx, p.id, doc, c.eventBinding); err != nil {
-			c.logger.Error("could not save article body", "article_id", p.id)
+			c.logger.ErrorContext(ctx, "could not save article body", "article_id", p.id, "reason", databaseFailure(err))
+			continue
 		}
+		c.logger.InfoContext(ctx, "article body saved", "article_id", p.id, "backfill", p.backfill,
+			"text_bytes", len(doc.body), "images", len(doc.images), "duration_ms", time.Since(start).Milliseconds())
 	}
 }

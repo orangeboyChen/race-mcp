@@ -225,14 +225,14 @@ func (e *Events) Run(ctx context.Context) {
 			if err := e.prune(workCtx); err == nil {
 				nextPrune = time.Now().Add(time.Hour)
 			} else if ctx.Err() == nil {
-				e.logger.Warn("article event cleanup will retry")
+				e.logger.ErrorContext(ctx, "article event cleanup will retry", "reason", databaseFailure(err))
 				nextPrune = time.Now().Add(time.Minute)
 			}
 		}
 		worked, err := e.deliver(workCtx)
 		cancel()
 		if err != nil && ctx.Err() == nil {
-			e.logger.Warn("article delivery queue will retry")
+			e.logger.ErrorContext(ctx, "article delivery queue will retry", "reason", databaseFailure(err))
 		}
 		if worked && err == nil {
 			continue
@@ -290,7 +290,12 @@ func (e *Events) deliver(ctx context.Context) (bool, error) {
 			status = response.StatusCode
 			response.Body.Close()
 		}
-		e.logger.Info("article callback delivery", "http_status", status, "outcome", outcome, "attempt", attempts+1)
+		level := slog.LevelInfo
+		if status != http.StatusGone && (status < 200 || status >= 300) && ctx.Err() == nil {
+			level = slog.LevelError
+		}
+		e.logger.Log(ctx, level, "article callback delivery", "article_id", articleID,
+			"http_status", status, "outcome", outcome, "attempt", attempts+1)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

@@ -172,7 +172,7 @@ func (e *Events) verifyCallback(ctx context.Context, sub subscription) bool {
 			outcome = "invalid_challenge_ack"
 		}
 	}
-	e.logger.Warn("article callback verification failed", "http_status", status, "outcome", outcome)
+	e.logger.ErrorContext(ctx, "article callback verification failed", "http_status", status, "outcome", outcome)
 	return false
 }
 
