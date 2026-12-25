@@ -93,7 +93,7 @@ func (s *Store) claim(ctx context.Context, slot time.Time) (bool, error) {
 		tag, err := tx.Exec(ctx, `INSERT INTO race_mcp_article_runs (slot)
 			SELECT $1::timestamptz WHERE NOT EXISTS (
 				SELECT 1 FROM race_mcp_article_runs WHERE finished_at IS NULL AND slot >= $2
-			) ON CONFLICT DO NOTHING`, slot, slot.Add(-collectionTimeout-time.Minute))
+			) ON CONFLICT DO NOTHING`, slot, slot.Add(-discoveryTimeout-time.Minute))
 		claimed = tag.RowsAffected() == 1
 		return err
 	})
@@ -139,23 +139,23 @@ type pendingArticle struct {
 	published time.Time
 }
 
-func (s *Store) pending(ctx context.Context, cutoff time.Time, accounts []string) ([]pendingArticle, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, url, published_at FROM race_mcp_articles
-		WHERE account=ANY($1) AND published_at>$2 AND body_fetched_at IS NULL AND next_body_attempt<=now()
-		ORDER BY next_body_attempt, published_at DESC LIMIT 250`, accounts, cutoff)
-	if err != nil {
-		return nil, err
+func (s *Store) claimBody(ctx context.Context, cutoff time.Time, accounts []string) (pendingArticle, error) {
+	var p pendingArticle
+	// Claim an individual public GET across replicas. The lease outlives the
+	// bounded request and allows a different worker to recover after a crash.
+	err := s.pool.QueryRow(ctx, `WITH picked AS (
+			SELECT id FROM race_mcp_articles
+			WHERE account=ANY($1) AND published_at>$2 AND body_fetched_at IS NULL
+				AND body_failures<6 AND next_body_attempt<=now()
+			ORDER BY next_body_attempt, published_at DESC, id LIMIT 1 FOR UPDATE SKIP LOCKED
+		)
+		UPDATE race_mcp_articles AS a SET next_body_attempt=now() + interval '2 minutes'
+		FROM picked WHERE a.id=picked.id RETURNING a.id, a.url, a.published_at`, accounts, cutoff).
+		Scan(&p.id, &p.url, &p.published)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pendingArticle{}, nil
 	}
-	defer rows.Close()
-	var pending []pendingArticle
-	for rows.Next() {
-		var p pendingArticle
-		if err := rows.Scan(&p.id, &p.url, &p.published); err != nil {
-			return nil, err
-		}
-		pending = append(pending, p)
-	}
-	return pending, rows.Err()
+	return p, err
 }
 
 func (s *Store) saveBody(ctx context.Context, id string, doc articlePage) error {

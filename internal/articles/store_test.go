@@ -112,6 +112,12 @@ func TestPostgreSQLCollectionAndRecentArticles(t *testing.T) {
 	workers.Go(func() { collector(store).runSlot(t.Context(), now) })
 	workers.Go(func() { collector(replica).runSlot(t.Context(), now.Add(10*time.Second)) })
 	workers.Wait()
+	if availableBodies.Load() != 0 || unavailableBodies.Load() != 0 {
+		t.Fatal("discovery made a public body request")
+	}
+	workers.Go(func() { collector(store).fetchMissing(t.Context()) })
+	workers.Go(func() { collector(replica).fetchMissing(t.Context()) })
+	workers.Wait()
 	if firstPage.Load() != 1 || secondPage.Load() != 1 || failedAccount.Load() != 1 ||
 		availableBodies.Load() != 1 || unavailableBodies.Load() != 1 || expiredBodies.Load() != 0 {
 		t.Fatalf("unexpected calls: %d %d %d %d %d %d", firstPage.Load(), secondPage.Load(), failedAccount.Load(),
@@ -138,18 +144,22 @@ func TestPostgreSQLCollectionAndRecentArticles(t *testing.T) {
 		second.Articles[0].Body != "" || second.Articles[0].BodyFetchedAt != nil {
 		t.Fatalf("unexpected next page: %+v %v", second, err)
 	}
-	missing, err := restarted.pending(t.Context(), now.Add(-config.Retention), config.Accounts)
-	if err != nil || len(missing) != 0 {
+	missing, err := restarted.claimBody(t.Context(), now.Add(-config.Retention), config.Accounts)
+	if err != nil || missing.id != "" {
 		t.Fatalf("body retry did not back off: %+v %v", missing, err)
 	}
 	if _, err := restarted.pool.Exec(t.Context(), "UPDATE race_mcp_articles SET next_body_attempt=now() WHERE id=$1", second.Articles[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	recoverBody.Store(true)
+	collector(restarted).fetchMissing(t.Context())
+	if firstPage.Load() != 1 || secondPage.Load() != 1 || failedAccount.Load() != 1 ||
+		availableBodies.Load() != 1 || unavailableBodies.Load() != 2 || expiredBodies.Load() != 0 {
+		t.Fatal("body retry made a paid discovery call, fetched an expired article, or skipped the due retry")
+	}
 	collector(restarted).runSlot(t.Context(), now.Add(time.Minute))
-	if firstPage.Load() != 2 || secondPage.Load() != 1 || availableBodies.Load() != 1 ||
-		unavailableBodies.Load() != 2 || expiredBodies.Load() != 0 {
-		t.Fatal("incremental collection fetched redundant pages, fetched expired records or skipped a due retry")
+	if firstPage.Load() != 2 || secondPage.Load() != 1 || failedAccount.Load() != 2 {
+		t.Fatal("incremental discovery paged past an entirely known page")
 	}
 	result, err = restarted.recent(t.Context(), config, recentInput{}, now)
 	if err != nil || len(result.Articles) != 2 || result.Articles[1].BodyStatus != "available" {
@@ -190,14 +200,27 @@ func TestPostgreSQLInterruptedSlot(t *testing.T) {
 	}
 }
 
-func TestCollectorRunPerformsStartupCleanup(t *testing.T) {
+func TestCollectorRunCleansUpAndFetchesBodiesWithoutDiscovery(t *testing.T) {
 	store := openFixture(t, testdb.URL(t))
 	old := Article{ID: "wechat:old", URL: "https://mp.weixin.qq.com/s/OldFixture", Account: "gh_fixture", Title: "Old",
 		PublishedAt: time.Now().Add(-48 * time.Hour)}
-	if _, err := store.savePage(t.Context(), []Article{old}); err != nil {
+	current := Article{ID: "wechat:current", URL: "https://mp.weixin.qq.com/s/CurrentFixture", Account: old.Account, Title: "Current",
+		PublishedAt: time.Now().Add(-time.Hour)}
+	if _, err := store.savePage(t.Context(), []Article{old, current}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewCollector(Config{Retention: 24 * time.Hour}, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := NewCollector(Config{Accounts: []string{old.Account}, Retention: 24 * time.Hour}, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	html := fixtureHTML(t)
+	c.sources.body.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/s/CurrentFixture" {
+			t.Error("body worker fetched an expired article")
+		}
+		return fixtureResponse(200, "text/html", html), nil
+	})
+	c.sources.list.Transport = fixtureTransport(func(*http.Request) (*http.Response, error) {
+		t.Error("body retry worker called paid discovery")
+		return fixtureResponse(502, "", ""), nil
+	})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -210,14 +233,56 @@ func TestCollectorRunPerformsStartupCleanup(t *testing.T) {
 	})
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		var n int
-		if err := store.pool.QueryRow(t.Context(), "SELECT count(*) FROM race_mcp_articles").Scan(&n); err != nil {
+		var n, fetched int
+		if err := store.pool.QueryRow(t.Context(), "SELECT count(*), count(body_fetched_at) FROM race_mcp_articles").Scan(&n, &fetched); err != nil {
 			t.Fatal(err)
 		}
-		if n == 0 {
+		if n == 1 && fetched == 1 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("collector did not clean up on startup")
+	t.Fatal("collector did not clean up and fetch pending bodies on startup")
+}
+
+func TestPostgreSQLBodyLeaseAndRetryLimit(t *testing.T) {
+	dsn := testdb.URL(t)
+	store := openFixture(t, dsn)
+	replica := openFixture(t, dsn)
+	now := time.Now()
+	const account = "gh_fixture"
+	item := Article{ID: "wechat:fixture", Account: account, Title: "Fixture", URL: "https://mp.weixin.qq.com/s/Fixture", PublishedAt: now}
+	if _, err := store.savePage(t.Context(), []Article{item}); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(store *Store) string {
+		t.Helper()
+		p, err := store.claimBody(t.Context(), now.Add(-time.Hour), []string{account})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.id
+	}
+	makeDue := func() {
+		t.Helper()
+		if _, err := store.pool.Exec(t.Context(), "UPDATE race_mcp_articles SET next_body_attempt=now()"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if first, other := claim(store), claim(replica); first != item.ID || other != "" {
+		t.Fatalf("replica leased an in-flight body: %q %q", first, other)
+	}
+	for attempt := 1; attempt <= 6; attempt++ {
+		makeDue()
+		if got := claim(replica); got != item.ID {
+			t.Fatalf("replica could not claim due body at attempt %d: %q", attempt, got)
+		}
+		if err := replica.deferBody(t.Context(), item.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeDue()
+	if got := claim(store); got != "" {
+		t.Fatalf("body exceeded retry cap: %q", got)
+	}
 }

@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
 )
 
-const collectionTimeout = 10 * time.Minute
+const discoveryTimeout = 5 * time.Minute
 
 type Collector struct {
 	config  Config
@@ -23,15 +24,19 @@ func NewCollector(cfg Config, store *Store, logger *slog.Logger) *Collector {
 }
 
 func (c *Collector) Run(ctx context.Context) {
-	cleanupDone := make(chan struct{})
-	go func() {
-		defer close(cleanupDone)
-		c.cleanupLoop(ctx)
-	}()
-	defer func() { <-cleanupDone }()
+	wakeBodies := make(chan struct{}, 1)
+	var workers sync.WaitGroup
+	workers.Go(func() { c.cleanupLoop(ctx) })
+	workers.Go(func() { c.bodyLoop(ctx, wakeBodies) })
+	defer workers.Wait()
 	for ctx.Err() == nil {
 		now := time.Now()
-		c.runSlot(ctx, now)
+		if c.runSlot(ctx, now) {
+			select {
+			case wakeBodies <- struct{}{}:
+			default:
+			}
+		}
 		// Recompute wall-clock time after work so delays never trigger a missed slot.
 		now = time.Now()
 		timer := time.NewTimer(time.Until(now.Truncate(time.Minute).Add(time.Minute)))
@@ -59,9 +64,9 @@ func (c *Collector) cleanupLoop(ctx context.Context) {
 	}
 }
 
-func (c *Collector) runSlot(ctx context.Context, now time.Time) {
+func (c *Collector) runSlot(ctx context.Context, now time.Time) bool {
 	if !c.config.scheduled(now) {
-		return
+		return false
 	}
 	slot := now.Truncate(time.Minute).UTC()
 	claimCtx, cancelClaim := context.WithTimeout(ctx, 5*time.Second)
@@ -69,14 +74,12 @@ func (c *Collector) runSlot(ctx context.Context, now time.Time) {
 	cancelClaim()
 	if err != nil {
 		c.logger.Error("could not claim article collection slot", "slot", slot)
-		return
+		return false
 	}
 	if !claimed {
-		return
+		return false
 	}
-	runCtx, cancelRun := context.WithTimeout(ctx, collectionTimeout)
-	defer cancelRun()
-	discoveryCtx, cancelDiscovery := context.WithTimeout(runCtx, 5*time.Minute)
+	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, discoveryTimeout)
 	incomplete := make([]string, 0)
 	// wxrank documents a limit of five requests per second.
 	limiter := rate.NewLimiter(rate.Every(250*time.Millisecond), 1)
@@ -87,12 +90,12 @@ func (c *Collector) runSlot(ctx context.Context, now time.Time) {
 		}
 	}
 	cancelDiscovery()
-	c.fetchMissing(runCtx)
 	finishCtx, cancelFinish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelFinish()
 	if err := c.store.finish(finishCtx, slot, incomplete); err != nil {
 		c.logger.Error("could not record article collection completion", "slot", slot)
 	}
+	return true
 }
 
 func (c *Collector) discoverAccount(ctx context.Context, limiter *rate.Limiter, account string) error {
@@ -147,15 +150,32 @@ func (c *Collector) discoverAccount(ctx context.Context, limiter *rate.Limiter, 
 	return nil
 }
 
-func (c *Collector) fetchMissing(ctx context.Context) {
-	missing, err := c.store.pending(ctx, time.Now().Add(-c.config.Retention), c.config.Accounts)
-	if err != nil {
-		c.logger.Error("could not load pending articles")
-		return
+func (c *Collector) bodyLoop(ctx context.Context, wake <-chan struct{}) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		sweep, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		c.fetchMissing(sweep)
+		cancel()
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		case <-wake:
+		}
 	}
-	for _, p := range missing {
+}
+
+func (c *Collector) fetchMissing(ctx context.Context) {
+	for range 250 {
 		if ctx.Err() != nil {
-			c.logger.Warn("article body collection time budget exhausted")
+			return
+		}
+		p, err := c.store.claimBody(ctx, time.Now().Add(-c.config.Retention), c.config.Accounts)
+		if err != nil {
+			c.logger.Error("could not claim pending article body")
+			return
+		}
+		if p.id == "" {
 			return
 		}
 		if !p.published.After(time.Now().Add(-c.config.Retention)) {
@@ -163,8 +183,7 @@ func (c *Collector) fetchMissing(ctx context.Context) {
 		}
 		doc, err := c.sources.fetchBody(ctx, p.url)
 		if ctx.Err() != nil {
-			c.logger.Warn("article body collection time budget exhausted")
-			return
+			return // A later worker can retry after the database lease expires.
 		}
 		if err != nil {
 			c.logger.Warn("public article body unavailable", "article_id", p.id, "error", err)
