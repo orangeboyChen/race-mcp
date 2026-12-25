@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/orangeboyChen/race-mcp/internal/mcpoauth"
 	"github.com/orangeboyChen/race-mcp/internal/races"
 )
 
@@ -25,7 +24,6 @@ func TestConfig(t *testing.T) {
 		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "SOURCE_ENABLED": "wat"}, false},
 		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "CACHE_TTL": "1m"}, false},
 		{map[string]string{"MCP_BEARER_TOKEN": "fixture", "SOURCE_ENABLED": "true", "DATABASE_URL": "unused"}, true},
-		{map[string]string{"OAUTH_ISSUER": "https://id.example", "OAUTH_CLIENT_ID": "fixture", "OAUTH_CLIENT_SECRET": "fixture", "OAUTH_ALLOWED_EMAIL": "owner@example.com", "MCP_PUBLIC_ORIGIN": "https://races.example", "DATABASE_URL": "fixture"}, true},
 	} {
 		_, err := fromEnv(func(k string) string { return test.env[k] })
 		if (err == nil) != test.valid {
@@ -113,7 +111,7 @@ func (bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 func TestMCPOverHTTP(t *testing.T) {
-	h, s := handler(config{Auth: mcpoauth.Config{BearerToken: "fixture"}}, nil)
+	h, s := handler(config{BearerToken: "fixture"})
 	s.Provider = fixtureProvider{}
 	for _, path := range []string{"/healthz", "/readyz", "/mcp"} {
 		w := httptest.NewRecorder()
@@ -167,5 +165,20 @@ func TestMCPOverHTTP(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != 401 {
 		t.Fatal(response.StatusCode)
+	}
+}
+
+func TestMCPRequiresBearerKey(t *testing.T) {
+	h, _ := handler(config{BearerToken: "fixture"})
+	for _, keys := range [][]string{nil, {"Bearer wrong"}, {"Bearer fixture", "Bearer fixture"}} {
+		r := httptest.NewRequest("POST", "/mcp", nil)
+		for _, key := range keys {
+			r.Header.Add("Authorization", key)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unexpected HTTP status %d", w.Code)
+		}
 	}
 }

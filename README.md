@@ -1,6 +1,6 @@
 # Race MCP
 
-A self-hosted, read-only race information server using Go and the official MCP SDK over Streamable HTTP. The first provider reads a public race calendar. Authentication follows [Health Activity Relay](https://github.com/orangeboyChen/health-activity-relay): single-owner OIDC login, ChatGPT Client ID Metadata Documents (CIMD), PKCE, rotating refresh tokens, and an optional static bearer API key.
+A self-hosted, read-only race information server using Go and the official MCP SDK over Streamable HTTP. The first provider reads a public race calendar. The MCP endpoint uses a static bearer API key.
 
 ## What works
 
@@ -9,7 +9,7 @@ A self-hosted, read-only race information server using Go and the official MCP S
 | `search_races` | Discover races by year, month, province, A/B/C category, full/half distance and source status. Also filter by keyword/confirmed dates, sort by date and paginate. |
 | `get_race` | Revisit public details using a stable ID such as `calendar:322`, including race date, start time, location and source status. |
 
-All race responses include source links, fetch timestamps and coverage warnings. Race queries use bounded in-memory caches and make no database queries. PostgreSQL is used only for OAuth state. There is no stored race catalog, change log or background polling job.
+All race responses include source links, fetch timestamps and coverage warnings. Race queries use bounded in-memory caches and make no database queries. There is no stored race catalog, change log or background polling job.
 
 The MCP client (such as dot) owns the workflow: search a date range, compare returned IDs with its own previous results, check user preferences and notify about new matches. When the user registers for a race, the client remembers its ID, periodically calls `get_race`, compares the fields with earlier observations and decides whether to notify. The server supplies current observations; it does not remember watched races, track registration decisions or deliver notifications.
 
@@ -27,7 +27,7 @@ The current provider does not expose shuttle arrangements, organizer announcemen
 
 ## Quick start: static API key
 
-Requires Go 1.26+. Set a strong, unique bearer token through your environment or secret manager:
+Requires Go 1.26+. Set a strong, unique API key through your environment or secret manager:
 
 ```sh
 export MCP_BEARER_TOKEN='replace-with-a-long-random-secret'
@@ -36,7 +36,7 @@ export SOURCE_ENABLED=true
 go run .
 ```
 
-Connect your MCP client to `http://localhost:8080/mcp` with `Authorization: Bearer <MCP_BEARER_TOKEN>`. API key means a static bearer credential; query parameters and `X-API-Key` are not accepted. The server refuses startup without an API key or complete OAuth configuration. Use HTTPS when exposing it outside localhost.
+Connect your MCP client to `http://localhost:8080/mcp` with `Authorization: Bearer <MCP_BEARER_TOKEN>`. API key means a static bearer credential; query parameters and `X-API-Key` are not accepted. The server requires an API key. Use HTTPS when exposing it outside localhost.
 
 ```json
 {
@@ -68,46 +68,23 @@ The source calendar's filter controls map to MCP arguments as follows. Multiple 
 
 Search returns `total`, `sorted_by`, `queried_years` and an optional `next_offset`. An empty `queried_years` means the default calendar page was used. `sort` accepts `date_asc` (default) or `date_desc`; races without confirmed dates are placed last. The default limit is 50 and the maximum is 200. Pagination is over the current cached observation; records may shift after refresh. Results represent current known races, not publication order or a feed of newly added records. The client identifies new matches by remembering stable IDs.
 
-## OAuth for ChatGPT
-
-Set the following in addition to the provider configuration:
-
-```dotenv
-DATABASE_URL=postgres://race:password@postgres:5432/race?sslmode=require
-MCP_PUBLIC_ORIGIN=https://races.example.com
-OAUTH_ISSUER=https://id.example.com/realms/owner
-OAUTH_CLIENT_ID=race-mcp
-OAUTH_CLIENT_SECRET=replace-me
-OAUTH_ALLOWED_EMAIL=owner@example.com
-```
-
-Register `https://races.example.com/.auth/oidc/callback` as the exact redirect URI with your OIDC provider. It must provide a verified email matching `OAUTH_ALLOWED_EMAIL`. Add `https://races.example.com/mcp` in ChatGPT using OAuth and Client ID Metadata Document. Discovery is available at `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource/mcp`.
-
-Like Relay, this implementation accepts only the documented ChatGPT CIMD client URLs and their exact associated redirects. It does not implement arbitrary CIMD, dynamic client registration, or generic OAuth client onboarding. Other MCP clients can use the static bearer key; it can coexist with OAuth. No OAuth sidecar is required.
-
-PostgreSQL stores only credential digests. Authorization codes are single-use, browser sessions use secure HTTP-only cookies, access tokens expire after an hour, and refresh token families expire after 30 days. Refresh reuse revokes the family. Changes to the origin, issuer, client credentials or allowed email invalidate earlier grants. Back up PostgreSQL if grants should survive replacement of the service.
-
 ## Configuration and deployment
 
-See [.env.example](.env.example) for all settings. Environment files are not automatically loaded by the binary. `CACHE_TTL` defaults to `30m` and must be at least `5m`. Refreshes happen only on client requests. The binary listens on `:8080` by default. PostgreSQL is opened only when OAuth is enabled and stores only OAuth state; `DATABASE_URL` is ignored in API-key-only mode. OAuth database access, transactions and migrations use GORM without raw SQL execution; parameterized `Where` conditions are supported. The OAuth database user needs schema creation/update permissions.
+See [.env.example](.env.example) for all settings. Environment files are not automatically loaded by the binary. `CACHE_TTL` defaults to `30m` and must be at least `5m`. Refreshes happen only on client requests. The binary listens on `:8080` by default.
 
 ```sh
 docker build -t race-mcp:local .
 docker run --rm -p 127.0.0.1:8080:8080 --env-file .env race-mcp:local
 ```
 
-The image runs as a non-root user. Put an HTTPS reverse proxy in front of the service and preserve the `Authorization` header. `/healthz` checks process liveness. `/readyz` checks PostgreSQL when configured; neither endpoint fetches the source or proves upstream data freshness. Cached records carry their observation time. Expired cache refresh failures return errors rather than silently returning old records.
+The image runs as a non-root user. Put an HTTPS reverse proxy in front of the service and preserve the `Authorization` header. `/healthz` checks process liveness. `/readyz` checks listener readiness. The health endpoints do not fetch the data source. Cached records carry their observation time. Expired cache refresh failures return errors rather than silently returning old records.
 
-CI runs unit, race-detector, MCP-over-HTTP and PostgreSQL/OIDC integration tests using synthetic data only, then builds and smoke-tests Linux AMD64 and ARM64 images on native runners. The manual Release workflow builds both architectures, publishes a GHCR manifest and creates a GitHub release. Because the initial main commit is deliberately empty, merge the implementation PR before the workflow becomes available for manual dispatch. Release is not triggered by this PR.
+CI runs unit, race-detector, MCP-over-HTTP tests using synthetic data only, then builds and smoke-tests Linux AMD64 and ARM64 images on native runners. The manual Release workflow builds both architectures, publishes a GHCR manifest and creates a GitHub release. Because the initial main commit is deliberately empty, merge the implementation PR before the workflow becomes available for manual dispatch. Release is not triggered by this PR.
 
 ## Development
 
-Use a **disposable** PostgreSQL database: integration tests clear the service's own tables.
+Run the tests with synthetic fixtures.
 
 ```sh
-gofmt -w .
-go vet ./...
-TEST_DATABASE_URL='postgres://postgres:test@localhost:5432/race_test?sslmode=disable' go test -race ./...
+go test -race ./...
 ```
-
-Without `TEST_DATABASE_URL`, database integration tests are explicitly skipped. No test contacts the live source. OAuth implementation is adapted from the same owner's Health Activity Relay; this repository changes consent text, table names and anonymous-access defaults for race queries.
